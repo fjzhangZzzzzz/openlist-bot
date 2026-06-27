@@ -4,6 +4,10 @@
 log_level: INFO
 
 # 用户配置
+# admin: 管理员 Telegram 用户 ID（拥有全部权限）
+# bot_token: Telegram Bot Token（从 @BotFather 获取）
+# member: 允许使用 /search 等命令的用户/群组 ID 白名单
+#         留空 [] 表示所有人可用，非空则只有列表中的 ID 可用
 user:
   admin: 1234567890
   bot_token: "your_bot_token_here"
@@ -13,7 +17,6 @@ user:
 openlist:
   openlist_host: "https://openlist.your-domain.com"
   openlist_token: "your_openlist_token"
-  openlist_web: "https://openlist.your-domain.com"
   download_path: /storage/girl
   download_tool: 115 Cloud
 
@@ -21,26 +24,6 @@ openlist:
 pansou:
   pansou_host: "https://pansou.your-domain.com"
   pansou_token: "your_pansou_token"
-
-# Prowlarr 配置（可选，用于种子搜索）
-prowlarr:
-  prowlarr_host: "https://prowlarr.your-domain.com"
-  prowlarr_api_key: "your_prowlarr_api_key"
-  torrent_cache_max: 10
-
-# TMDB 配置（可选，用于电影搜索）
-tmdb:
-  tmdb_api_key: "your_tmdb_api_key"
-
-# SmartStrm 配置（可选，用于 STRM 生成）
-smartstrm:
-  smartstrm_url: "https://strm.your-domain.com/webhook/xxx"
-  task_name: "115"
-
-# Jellyfin 配置（可选，用于媒体库扫描）
-jellyfin:
-  jellyfin_host: "https://jellyfin.your-domain.com"
-  jellyfin_api_key: "your_jellyfin_api_key"
 
 # 代理配置（可选）
 proxy:
