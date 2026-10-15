@@ -265,86 +265,80 @@ pub async fn handle_ods(
     Ok(())
 }
 
-pub async fn start_background_notifier(bot: Bot, ctx: Arc<BotContext>) {
+pub async fn start_background_notifier(bot: Option<Bot>, ctx: Arc<BotContext>) {
     info!("Starting background task monitor loop");
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-
-    // First run initialization flag
-    let mut initialized = false;
-
+    let mut tracker = super::smartstrm::CompletionTracker::default();
+    let webhook_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build SmartStrm webhook client");
+    // A bounded retry queue coalesces each poll's completions into one scan.
+    let mut attempts_left = 0;
+    let mut pending_url = String::new();
     loop {
         interval.tick().await;
-
-        let admin_id = {
+        let (admin_id, webhook) = {
             let cfg = ctx.config.read().await;
-            cfg.user.admin
+            (cfg.user.admin, cfg.smartstrm.clone())
         };
-
-        if admin_id == 0 {
-            continue;
+        if pending_url != webhook.webhook_url || !webhook.enabled {
+            attempts_left = 0;
+            pending_url = webhook.webhook_url.clone();
         }
-
         match ctx.openlist.get_offline_download_done_task().await {
             Ok(done_tasks) => {
-                let mut done_ids = ctx.od_done_ids.lock().await;
-
-                // Gather current completed IDs
-                let current_done_ids: std::collections::HashSet<String> =
-                    done_tasks.iter().map(|t| t.id.clone()).collect();
-
-                if !initialized {
-                    *done_ids = current_done_ids;
-                    initialized = true;
-                    info!(
-                        "Completed task monitor initialized with {} existing items",
-                        done_ids.len()
-                    );
-                    continue;
+                let new_dones = tracker.observe(&done_tasks);
+                if webhook.enabled
+                    && new_dones
+                        .iter()
+                        .any(|task| task.error.as_deref().unwrap_or("").is_empty())
+                {
+                    attempts_left = 3;
                 }
-
-                // Check for new done tasks
-                let new_dones: Vec<_> = done_tasks
-                    .iter()
-                    .filter(|t| !done_ids.contains(&t.id))
-                    .collect();
-
-                for task in new_dones {
-                    let (name, path) = extract_file_info(&task.name);
-                    let size = format_size(task.total_bytes);
-                    let msg = if let Some(err) = &task.error {
-                        if !err.is_empty() {
+                // Telegram delivery failure does not prevent the webhook.
+                if attempts_left > 0 {
+                    attempts_left -= 1;
+                    match super::smartstrm::trigger(&webhook_client, &webhook).await {
+                        Ok(()) => {
+                            attempts_left = 0;
+                            info!("SmartStrm webhook accepted download completion scan");
+                        }
+                        Err(error) => error!(
+                            "SmartStrm webhook failed ({} retries remaining): {}",
+                            attempts_left, error
+                        ),
+                    }
+                }
+                if let Some(bot) = &bot {
+                    if admin_id == 0 {
+                        continue;
+                    }
+                    for task in new_dones {
+                        let (name, path) = extract_file_info(&task.name);
+                        let msg = if let Some(error) =
+                            task.error.as_deref().filter(|error| !error.is_empty())
+                        {
                             format!(
                                 "❌ 下载失败\n\n文件: {}\n路径: {}\n错误: {}",
-                                name, path, err
+                                name, path, error
                             )
                         } else {
                             format!(
                                 "✅ 下载完成\n\n文件: {}\n大小: {}\n路径: {}",
-                                name, size, path
+                                name,
+                                format_size(task.total_bytes),
+                                path
                             )
+                        };
+                        if let Err(error) = bot.send_message(ChatId(admin_id), msg).await {
+                            error!("Failed to send completion notification to admin: {}", error);
                         }
-                    } else {
-                        format!(
-                            "✅ 下载完成\n\n文件: {}\n大小: {}\n路径: {}",
-                            name, size, path
-                        )
-                    };
-
-                    info!(
-                        "Sending download task completion notification for task: {}",
-                        task.id
-                    );
-                    if let Err(e) = bot.send_message(ChatId(admin_id), msg).await {
-                        error!("Failed to send completion notification to admin: {}", e);
                     }
                 }
-
-                // Sync
-                *done_ids = current_done_ids;
             }
-            Err(e) => {
-                error!("Monitor loop error fetching completed tasks: {}", e);
-            }
+            Err(error) => error!("Monitor loop error fetching completed tasks: {}", error),
         }
     }
 }

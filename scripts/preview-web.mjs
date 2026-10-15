@@ -49,6 +49,7 @@ const folders = new Map([
   ],
 ]);
 let session = {
+  smartstrm: { enabled: false, webhook_url: "" },
   username: "本地预览",
   secondary_required: false,
   download_path: "/storage/girl",
@@ -255,6 +256,7 @@ const server = createServer(async (req, res) => {
           download_path: body.path,
           download_tool: body.tool,
           allowed_sources: body.allowed_sources,
+          smartstrm: body.smartstrm || session.smartstrm,
         };
         data = { kind: "message", text: "预览设置已更新（仅内存）。" };
         break;

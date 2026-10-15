@@ -6,3 +6,5 @@ pub mod offline_download;
 pub mod search;
 pub mod storage_browse;
 pub mod ui;
+
+pub mod smartstrm;

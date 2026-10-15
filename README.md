@@ -159,3 +159,27 @@ MIT License
 Web 工作台使用独立的文件、搜索和任务视图；目录支持面包屑与浏览器前进/后退。
 任务更新保留当前分页，搜索结果及筛选在页面内切换时保留；刷新整个页面会重置这些临时状态。
 快捷命令仍可使用，命令结果会进入相应功能页。删除操作直接作用于网盘原文件，请核对确认窗口中的路径与文件名。
+
+
+## 下载完成后联动 SmartStrm
+
+在 Web「下载与搜索设置」或 Telegram「下载设置」中配置以下两项，也可直接编辑 `config.yaml`：
+
+```yaml
+smartstrm:
+  enabled: true
+  webhook_url: "http://smartstrm:8024/webhook/你的密钥?task=115"
+```
+
+从 SmartStrm「系统设置 → Webhook」复制地址，追加 `?task=115`（已有查询参数则追加 `&task=115`）。
+`task` 是已有的 SmartStrm 任务名；Bot 会移除地址中的此参数，并发送 `{"event":"a_task","task":{"name":"115"}}`。
+任务沿用 SmartStrm 中的现有设置。跨容器访问时，两个容器必须在共同 Docker 网络中。
+
+每 30 秒检查 OpenList 下载完成列表，仅新增的成功任务会触发，同轮多个完成任务合并为一次扫描。
+启动时仅记录历史任务；失败下载不触发，失败后重试成功可以触发。此联动在仅运行 Web 时同样有效。
+Webhook 请求超时为 15 秒，失败最多尝试 3 次；发生响应丢失时重试可能重复触发扫描。
+检查的是当前 OpenList 账号的全部离线下载任务，包括通过其他入口提交的任务。
+Web / Telegram 保存后下轮轮询生效；手动编辑 YAML 后需重启。Webhook 地址含密钥，不应公开。
+
+可在容器内运行 `docker exec openlist-bot ./openlist-bot test-smartstrm-webhook` 测试配置；
+此命令会实际触发一次指定的 SmartStrm 任务，但不会启动 Telegram 机器人。

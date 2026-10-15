@@ -44,3 +44,10 @@ proxy:
   hostname: 127.0.0.1
   port: 10808
   scheme: http
+
+# 下载成功后触发 SmartStrm（默认关闭，无须重启即可通过 Web / Bot 设置更新）
+# 地址末尾 task 参数是已有的 SmartStrm 任务名，由 Bot 转换为 a_task 请求。
+# Docker 跨容器访问需加入共同网络，不能用 127.0.0.1 指向其他容器。
+smartstrm:
+  enabled: false
+  webhook_url: ""  # 例如 http://smartstrm:8024/webhook/你的密钥?task=115

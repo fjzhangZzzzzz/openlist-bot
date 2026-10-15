@@ -80,8 +80,18 @@ impl Default for SearchConfig {
     }
 }
 
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+pub struct SmartStrmConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub webhook_url: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
+    #[serde(default)]
+    pub smartstrm: SmartStrmConfig,
     #[serde(default = "default_log_level")]
     pub log_level: String,
     #[serde(default)]
@@ -137,6 +147,7 @@ impl Config {
             }
         };
         let config: Config = serde_yaml::from_str(&content)?;
+        config.smartstrm.validate()?;
         Ok(config)
     }
 
@@ -185,6 +196,7 @@ mod tests {
 
     fn test_config() -> Config {
         Config {
+            smartstrm: SmartStrmConfig::default(),
             web: None,
             log_level: "INFO".into(),
             user: UserConfig {
@@ -202,6 +214,24 @@ mod tests {
             proxy: None,
             search: SearchConfig::default(),
         }
+    }
+
+    #[test]
+    fn old_configs_default_to_disabled_and_webhook_fields_round_trip() {
+        let mut config = test_config();
+        let mut old = serde_json::to_value(&config).unwrap();
+        old.as_object_mut().unwrap().remove("smartstrm");
+        let old: Config = serde_json::from_value(old).unwrap();
+        assert!(!old.smartstrm.enabled);
+        assert!(old.smartstrm.webhook_url.is_empty());
+        config.smartstrm = SmartStrmConfig {
+            enabled: true,
+            webhook_url: "http://smartstrm:8024/webhook/example?task=115".into(),
+        };
+        let restored: Config =
+            serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+        assert!(restored.smartstrm.enabled);
+        assert_eq!(restored.smartstrm.webhook_url, config.smartstrm.webhook_url);
     }
 
     #[test]

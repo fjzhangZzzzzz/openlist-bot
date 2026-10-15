@@ -10,7 +10,7 @@ use axum::{
     routing::any,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         OnceLock,
@@ -100,6 +100,7 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
         axum::serve(listener, mock).await.unwrap();
     });
     let config = Config {
+        smartstrm: crate::config::SmartStrmConfig::default(),
         log_level: "INFO".into(),
         user: UserConfig::default(),
         web: Some(web_config()),
@@ -132,7 +133,6 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
         pansou_pages: Mutex::new(HashMap::new()),
         pansou_results: Mutex::new(HashMap::new()),
         pansou_order: Mutex::new(VecDeque::new()),
-        od_done_ids: Mutex::new(HashSet::new()),
     });
     (
         Arc::new(WebState {
@@ -608,4 +608,28 @@ async fn browser_fixture() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn settings_expose_webhook_and_reject_invalid_target_before_saving() {
+    let (state, _) = fixture().await;
+    let app = routes(state);
+    let cookie = sign_in(&app).await;
+    let response = request(&app, "/api/session", json!({}), Some(&cookie), true).await;
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 32768).await.unwrap()).unwrap();
+    assert_eq!(body["smartstrm"]["enabled"], false);
+    let response = request(
+        &app,
+        "/api/action",
+        json!({
+            "action":"settings", "path":"/资料", "tool":"qbittorrent",
+            "allowed_sources":[], "secondary_password": SECONDARY,
+            "smartstrm":{"enabled":true,"webhook_url":"http://smartstrm:8024/webhook/example"}
+        }),
+        Some(&cookie),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

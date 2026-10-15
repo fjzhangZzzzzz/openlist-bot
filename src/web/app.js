@@ -1022,6 +1022,20 @@ async function settingsDialog() {
         required: true,
       },
       {
+        name: "smartstrm_enabled",
+        label: "下载完成后触发 SmartStrm",
+        options: ["关闭", "开启"],
+        value: account.smartstrm?.enabled ? "开启" : "关闭",
+        note: "仅成功完成的新任务触发；同一轮多个完成任务合并为一次扫描。保存后立即生效。",
+      },
+      {
+        name: "smartstrm_webhook_url",
+        label: "SmartStrm Webhook 地址",
+        type: "url",
+        value: account.smartstrm?.webhook_url || "",
+        note: "从 SmartStrm 系统设置复制地址，追加 ?task=115 指定已有任务。地址含密钥，请勿分享。",
+      },
+      {
         name: "sources",
         label: "允许的搜索源",
         value: account.allowed_sources.join(", "),
@@ -1033,6 +1047,10 @@ async function settingsDialog() {
       await perform("settings", {
         path: values.path,
         tool: values.tool,
+        smartstrm: {
+          enabled: values.smartstrm_enabled === "开启",
+          webhook_url: values.smartstrm_webhook_url.trim(),
+        },
         allowed_sources: values.sources
           .split(/[,，]/)
           .map((s) => s.trim())

@@ -4,7 +4,7 @@ mod handlers;
 mod utils;
 mod web;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use teloxide::net::Download;
 use teloxide::prelude::*;
@@ -129,8 +129,6 @@ pub struct BotContext {
     pub pansou_results: Mutex<HashMap<String, PanSouResult>>,
     // Insertion order of search sessions (cmid), for bounded eviction.
     pub pansou_order: Mutex<VecDeque<String>>,
-
-    pub od_done_ids: Mutex<HashSet<String>>,
 }
 
 /// Maximum number of search sessions kept in the PanSou caches.
@@ -314,6 +312,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return web::hash_password_command();
     }
     let config = Config::load()?;
+    if std::env::args().nth(1).as_deref() == Some("test-smartstrm-webhook") {
+        if !config.smartstrm.enabled {
+            return Err("SmartStrm webhook is disabled".into());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        handlers::smartstrm::trigger(&client, &config.smartstrm).await?;
+        println!("SmartStrm webhook accepted the configured task");
+        return Ok(());
+    }
     if let Some(web) = &config.web {
         web::validate_config(web)?;
     }
@@ -355,9 +365,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         pansou_pages: Mutex::new(HashMap::new()),
         pansou_results: Mutex::new(HashMap::new()),
         pansou_order: Mutex::new(VecDeque::new()),
-        od_done_ids: Mutex::new(HashSet::new()),
     });
 
+    let monitor_bot = telegram_enabled.then(|| Bot::new(bot_token.clone()));
+    let monitor_ctx = bot_context.clone();
+    tokio::spawn(async move {
+        start_background_notifier(monitor_bot, monitor_ctx).await;
+    });
     let web_server = web::start(bot_context.clone()).await?;
     if !telegram_enabled {
         let server = web_server.expect("web configured for web-only mode");
@@ -387,13 +401,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                            /help - 帮助";
         let _ = bot.send_message(ChatId(admin_chat_id), startup_msg).await;
     }
-
-    // Start background task completion checking loop
-    let bot_clone = bot.clone();
-    let ctx_clone = bot_context.clone();
-    tokio::spawn(async move {
-        start_background_notifier(bot_clone, ctx_clone).await;
-    });
 
     // Create the dispatcher and add handlers
     let handler = dptree::entry()
@@ -744,11 +751,11 @@ async fn text_message_handler(bot: Bot, msg: Message, ctx: Arc<BotContext>) -> R
             // Telegram API await, otherwise every auth check (config read)
             // blocks until the send completes.
             let proxy_enabled = match key.as_str() {
-                "proxy.enable" => match text.to_ascii_lowercase().as_str() {
+                "proxy.enable" | "smartstrm.enabled" => match text.to_ascii_lowercase().as_str() {
                     "true" => Some(true),
                     "false" => Some(false),
                     _ => {
-                        bot.send_message(chat_id, "❌ 更新失败: 代理启用值必须是 true 或 false")
+                        bot.send_message(chat_id, "❌ 更新失败: 启用值必须是 true 或 false")
                             .await?;
                         return Ok(());
                     }
@@ -774,9 +781,29 @@ async fn text_message_handler(bot: Bot, msg: Message, ctx: Arc<BotContext>) -> R
 
             let save_result = {
                 let mut cfg = ctx.config.write().await;
+                if key.starts_with("smartstrm.") {
+                    let mut webhook = cfg.smartstrm.clone();
+                    if key == "smartstrm.webhook_url" {
+                        webhook.webhook_url = text.trim().to_string();
+                    } else {
+                        webhook.enabled = proxy_enabled.unwrap_or(false);
+                    }
+                    if let Err(error) = webhook.validate() {
+                        drop(cfg);
+                        bot.send_message(chat_id, format!("❌ 更新失败: {}", error))
+                            .await?;
+                        return Ok(());
+                    }
+                }
                 cfg.update_and_save(|candidate| match key.as_str() {
                     "openlist.download_path" => candidate.openlist.download_path = text.to_string(),
                     "openlist.download_tool" => candidate.openlist.download_tool = text.to_string(),
+                    "smartstrm.webhook_url" => {
+                        candidate.smartstrm.webhook_url = text.trim().to_string()
+                    }
+                    "smartstrm.enabled" => {
+                        candidate.smartstrm.enabled = proxy_enabled.unwrap_or(false)
+                    }
                     "proxy.enable" | "proxy.hostname" | "proxy.port" => {
                         let proxy =
                             candidate
@@ -806,7 +833,12 @@ async fn text_message_handler(bot: Bot, msg: Message, ctx: Arc<BotContext>) -> R
                     chat_id,
                     format!(
                         "✅ 配置已更新！\n\n• {}: {}\n\n⚠️ 部分配置需要重启机器人后生效",
-                        name, text
+                        name,
+                        if key == "smartstrm.webhook_url" {
+                            "已保存（地址已隐藏）"
+                        } else {
+                            text
+                        }
                     ),
                 )
                 .await?;
@@ -2345,6 +2377,20 @@ async fn callback_handler(
             info_text.push_str(&format!(
                 "• 默认下载工具: {}\n\n",
                 cfg.openlist.download_tool
+            ));
+
+            info_text.push_str(&format!(
+                "【SmartStrm】\n• 下载完成联动: {}\n• Webhook: {}\n\n",
+                if cfg.smartstrm.enabled {
+                    "已启用"
+                } else {
+                    "已关闭"
+                },
+                if cfg.smartstrm.webhook_url.is_empty() {
+                    "未配置"
+                } else {
+                    "已配置（地址隐藏）"
+                }
             ));
 
             info_text.push_str("【代理】\n");

@@ -371,7 +371,7 @@ async fn session(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Resu
     state.authorize(&headers).await?;
     let config = state.ctx.config.read().await;
     Ok(Json(
-        json!({"username": state.config.username, "secondary_required": state.config.secondary_password_hash.is_some(), "download_path": config.openlist.download_path, "download_tool": config.openlist.download_tool, "allowed_sources": config.search.allowed_sources, "pansou_enabled": config.pansou.is_some(), "upload_limit": UPLOAD_LIMIT}),
+        json!({"username": state.config.username, "secondary_required": state.config.secondary_password_hash.is_some(), "download_path": config.openlist.download_path, "download_tool": config.openlist.download_tool, "allowed_sources": config.search.allowed_sources, "pansou_enabled": config.pansou.is_some(), "upload_limit": UPLOAD_LIMIT, "smartstrm": config.smartstrm}),
     ))
 }
 
@@ -403,6 +403,8 @@ struct Action {
     #[serde(default)]
     allowed_sources: Vec<String>,
     secondary_password: Option<String>,
+    #[serde(default)]
+    smartstrm: Option<crate::config::SmartStrmConfig>,
 }
 
 fn valid_path(path: &str) -> Result<()> {
@@ -558,6 +560,9 @@ async fn action(
         }
         "settings" => {
             valid_path(&input.path)?;
+            if let Some(webhook) = &input.smartstrm {
+                webhook.validate().map_err(bad)?;
+            }
             if input.tool.trim().is_empty()
                 || input.tool.len() > 128
                 || input.allowed_sources.len() > 50
@@ -574,6 +579,9 @@ async fn action(
                     cfg.openlist.download_path = input.path;
                     cfg.openlist.download_tool = input.tool;
                     cfg.search.allowed_sources = input.allowed_sources;
+                    if let Some(webhook) = input.smartstrm {
+                        cfg.smartstrm = webhook;
+                    }
                 })
                 .map_err(|_| {
                     err(
