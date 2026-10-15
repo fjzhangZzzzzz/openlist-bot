@@ -6,7 +6,6 @@ let taskPanel = null;
 let taskTimer = null;
 let dialogAction = null;
 let dialogPending = false;
-let knownDone = null;
 let viewEpoch = 0;
 let authEpoch = 0;
 let dialogEpoch = 0;
@@ -48,15 +47,21 @@ function message(text, user = false) {
   return content;
 }
 function showError(error) {
-  const node = message(error.message || "操作失败，请稍后重试");
-  node.classList.add("error");
+  notice(error.message || "操作失败，请稍后重试。", true);
 }
 function loggedOut() {
   authEpoch++;
   dialogEpoch++;
   account = null;
   taskPanel = null;
-  knownDone = null;
+  lastFiles = lastSearch = lastTasks = null;
+  searchKeyword = "";
+  searchType = "";
+  currentPath = "";
+  fileFilter = "";
+  selectedFiles.clear();
+  pages.clear();
+  $("view-content").replaceChildren();
   clearInterval(taskTimer);
   taskTimer = null;
   if ($("operation-dialog").open) $("operation-dialog").close();
@@ -86,7 +91,8 @@ async function api(path, body = {}, options = {}) {
     };
   }
   if (!response.ok) {
-    if (response.status === 401 && path !== "/api/login" && epoch === authEpoch) loggedOut();
+    if (response.status === 401 && path !== "/api/login" && epoch === authEpoch)
+      loggedOut();
     throw new Error(data.error || "操作失败");
   }
   return data;
@@ -106,10 +112,17 @@ async function rawAction(action, extra = {}) {
 }
 async function perform(action, extra = {}, label) {
   const epoch = viewEpoch;
-  if (label) message(label, true);
+  const reading = ["browse", "storages", "search", "tasks", "file"].includes(
+    action,
+  );
+  const request = reading ? ++readEpoch : readEpoch;
+  if (label && activeView === "commands") message(label, true);
   return busy(async () => {
     const data = await rawAction(action, extra);
-    if (account && epoch === viewEpoch) render(data);
+    if (account && epoch === viewEpoch && (!reading || request === readEpoch))
+      render(
+        data.kind === "search" ? { ...data, keyword: extra.keyword } : data,
+      );
     return data;
   });
 }
@@ -140,9 +153,17 @@ function safeLink(url, text) {
     return null;
   }
 }
-function paged(container, items, renderRow, emptyText = "这里暂时没有内容。") {
-  let page = 0;
+function paged(
+  container,
+  items,
+  renderRow,
+  emptyText = "这里暂时没有内容。",
+  key = "default",
+) {
+  let page = pages.get(key) || 0;
   function draw() {
+    page = Math.max(0, Math.min(page, Math.ceil(items.length / 12) - 1));
+    pages.set(key, page);
     container.replaceChildren();
     if (!items.length) {
       container.append(el("div", emptyText, "empty"));
@@ -176,14 +197,6 @@ function paged(container, items, renderRow, emptyText = "这里暂时没有内�
   }
   draw();
 }
-function panel(parent, title) {
-  const root = el("section", null, "result-panel");
-  const heading = el("div", title, "panel-title");
-  const body = el("div");
-  root.append(heading, body);
-  parent.append(root);
-  return { root, heading, body };
-}
 function childPath(path, name) {
   return `${path.replace(/\/$/, "")}/${name}`;
 }
@@ -191,210 +204,557 @@ function parentPath(path) {
   return path.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
 }
 
-function render(data) {
-  const content = message();
-  switch (data.kind) {
-    case "message":
-      content.append(el("p", data.text));
-      break;
-    case "storages": {
-      const view = panel(content, "你的存储空间");
-      paged(
-        view.body,
-        data.items,
-        (item) => {
-          const row = el("div", null, "file-row");
-          const title = item.mount_path || "/";
-          const main = button(
-            title,
-            () => perform("browse", { path: title }, `浏览 ${title}`),
-            "file-open row-main",
-          );
-          main.disabled = item.disabled;
-          main.append(
-            el(
-              "small",
-              item.disabled ? "已停用" : item.remark || "点击进入目录",
-            ),
-          );
-          row.append(el("span", "▤", "row-icon"), main, el("span", "↗"));
-          return row;
-        },
-        "没有可用的存储空间。",
-      );
-      content.append(
-        button("浏览根目录", () => perform("browse", { path: "/" }, "浏览 /")),
-      );
-      break;
+const viewTitles = {
+  files: "文件浏览",
+  search: "资源搜索",
+  tasks: "下载任务",
+  commands: "快捷命令",
+};
+let activeView = "files";
+let currentPath = "";
+let lastFiles = null;
+let lastSearch = null;
+let lastTasks = null;
+let searchKeyword = "";
+let searchType = "";
+let fileFilter = "";
+let fileSort = "name";
+let taskFilter = "all";
+let readEpoch = 0;
+const pages = new Map();
+const selectedFiles = new Set();
+
+function notice(text, error = false) {
+  const node = $("notice");
+  node.textContent = text;
+  node.hidden = !text;
+  node.classList.toggle("is-error", error);
+}
+function viewLink(text, view, path) {
+  const link = el("a", text);
+  link.href = `#${view}${path === undefined ? "" : `?path=${encodeURIComponent(path)}`}`;
+  return link;
+}
+function setView(view) {
+  activeView = view;
+  dialogEpoch++;
+  if ($("operation-dialog").open && !dialogPending)
+    $("operation-dialog").close();
+  viewEpoch++;
+  readEpoch++;
+  taskPanel = null;
+  clearInterval(taskTimer);
+  taskTimer = null;
+  $("view-title").textContent = viewTitles[view];
+  $("chat").hidden = view !== "commands";
+  document.querySelector(".composer-area").hidden = view !== "commands";
+  $("view-content").hidden = view === "commands";
+  $("view-content").replaceChildren();
+  document.querySelectorAll("[data-view]").forEach((node) => {
+    if (node.dataset.view === view) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
+  });
+  notice("");
+}
+function route(view, path) {
+  const hash = `#${view}${path === undefined ? "" : `?path=${encodeURIComponent(path)}`}`;
+  if (globalThis.location?.hash === hash) return navigate(view, path);
+  if (globalThis.location) globalThis.location.hash = hash;
+  else return navigate(view, path);
+}
+async function navigate(view = "files", path) {
+  if (!account) return;
+  if (!viewTitles[view]) view = "files";
+  setView(view);
+  if (view === "files") {
+    if (path !== undefined && path !== currentPath) {
+      fileFilter = "";
+      selectedFiles.clear();
     }
-    case "files": {
-      const view = panel(content, data.path);
-      const items = [...data.items].sort(
-        (a, b) =>
-          Number(b.is_dir) - Number(a.is_dir) ||
-          a.name.localeCompare(b.name, "zh-CN"),
-      );
-      paged(
-        view.body,
-        items,
-        (item) => {
-          const row = el("div", null, "file-row");
-          const path = childPath(data.path, item.name);
-          const main = button(
-            item.name,
-            () =>
-              perform(
-                item.is_dir ? "browse" : "file",
-                { path },
-                `${item.is_dir ? "浏览" : "查看"} ${path}`,
-              ),
-            "file-open row-main",
-          );
-          main.append(el("small", item.is_dir ? "文件夹" : size(item.size)));
-          row.append(
-            el("span", item.is_dir ? "▱" : "·", "row-icon"),
-            main,
-            button(
-              "删除",
-              () =>
-                openOperation(
-                  "删除文件",
-                  `确定删除「${path}」？文件夹会连同内容一起删除，此操作无法在工作台撤销。`,
-                  [],
-                  true,
-                  async (_, password) => {
-                    await perform(
-                      "remove",
-                      {
-                        path: data.path,
-                        name: item.name,
-                        secondary_password: password,
-                      },
-                      `删除 ${path}`,
-                    );
-                    await perform("browse", { path: data.path }).catch(showError);
-                  },
-                ),
-              "chip danger",
-            ),
-          );
-          return row;
-        },
-        "这是一个空目录。",
-      );
-      const actions = el("div", null, "actions");
-      if (data.path !== "/")
-        actions.append(
-          button("↑ 上一级", () =>
-            perform("browse", { path: parentPath(data.path) }),
-          ),
-        );
-      actions.append(
-        button("新建文件夹", () =>
-          openOperation(
-            "新建文件夹",
-            `位置：${data.path}`,
-            [{ name: "name", label: "文件夹名称", required: true }],
-            true,
-            async (values, password) => {
-              await perform("mkdir", {
-                path: data.path,
-                name: values.name,
-                secondary_password: password,
-              });
-              await perform("browse", { path: data.path }).catch(showError);
-            },
-          ),
-        ),
-        button("上传文件", () => uploadDialog(data.path)),
-        button("刷新缓存", () => refreshDialog(data.path)),
-      );
-      content.append(actions);
-      break;
-    }
-    case "file": {
-      const view = panel(content, data.name);
-      const row = el("div", null, "empty");
-      row.append(el("p", size(data.size)));
-      const link = data.url && safeLink(data.url, "打开 / 下载文件 ↗");
-      row.append(link || el("p", "此存储未提供可用的直链。"));
-      view.body.append(row);
-      break;
-    }
-    case "search": {
-      if (data.warnings?.length)
-        content.append(el("p", data.warnings.join("；"), "muted"));
-      const view = panel(content, `搜索结果 · ${data.items.length} 项`);
-      const filter = el("select", null, "result-filter");
-      filter.setAttribute("aria-label", "筛选网盘类型");
-      filter.append(new Option("全部类型", ""));
-      [...new Set(data.items.map((x) => x.pan_type))]
-        .sort()
-        .forEach((type) => filter.append(new Option(type, type)));
-      view.heading.append(filter);
-      function draw() {
-        paged(
-          view.body,
-          data.items.filter(
-            (x) => !filter.value || x.pan_type === filter.value,
-          ),
-          (item) => {
-            const row = el("div", null, "search-row");
-            const main = el("div", null, "row-main");
-            main.append(
-              el("strong", item.name || "未命名资源"),
-              el(
-                "small",
-                [
-                  item.pan_type,
-                  item.size,
-                  item.password ? `提取码：${item.password}` : "",
-                ]
-                  .filter(Boolean)
-                  .join(" · "),
-              ),
-            );
-            const link = safeLink(item.url, "打开资源 ↗");
-            if (link) main.append(link);
-            main.append(el("span", item.url, "inline-url"));
-            row.append(
-              main,
-              button("下载", () => downloadDialog(item.url)),
-            );
-            return row;
-          },
-          "没有找到匹配资源，请换个关键词或检查搜索源设置。",
+    currentPath = path ?? currentPath;
+    await perform(
+      currentPath ? "browse" : "storages",
+      currentPath ? { path: currentPath } : {},
+    );
+  } else if (view === "search") {
+    drawSearch(lastSearch);
+  } else if (view === "tasks") {
+    await perform("tasks");
+  }
+}
+function readRoute() {
+  const [view, query = ""] = (location.hash.slice(1) || "files").split("?");
+  return navigate(
+    view,
+    new URLSearchParams(query).get("path") ?? undefined,
+  ).catch(showError);
+}
+function tablePanel(title, caption) {
+  const root = el("section", null, "workspace-panel");
+  const heading = el("div", null, "section-heading");
+  const text = el("div");
+  text.append(el("h2", title), el("p", caption, "muted"));
+  heading.append(text);
+  const body = el("div", null, "list-body");
+  root.append(heading, body);
+  $("view-content").append(root);
+  return { root, heading, body };
+}
+function createSelect(label, values, value, change) {
+  const select = el("select", null, "toolbar-select");
+  select.setAttribute("aria-label", label);
+  for (const [id, text] of values) select.append(new Option(text, id));
+  select.value = value;
+  select.addEventListener("change", () => change(select.value));
+  return select;
+}
+function breadcrumbs(path) {
+  const nav = el("nav", null, "breadcrumbs");
+  nav.setAttribute("aria-label", "当前目录");
+  nav.append(viewLink("全部存储", "files", ""));
+  let full = "";
+  const parts = path.split("/").filter(Boolean);
+  if (!parts.length) nav.append(el("span", "/", "muted"));
+  parts.forEach((part, i) => {
+    full += `/${part}`;
+    nav.append(el("span", "/", "muted"));
+    const link = viewLink(part, "files", full);
+    if (i === parts.length - 1) link.setAttribute("aria-current", "location");
+    nav.append(link);
+  });
+  return nav;
+}
+function refreshFiles() {
+  return perform(
+    currentPath ? "browse" : "storages",
+    currentPath ? { path: currentPath } : {},
+  );
+}
+function deleteFiles(path, names) {
+  const remaining = [...names];
+  openOperation(
+    names.length > 1 ? `删除 ${names.length} 个项目` : "删除文件",
+    `位置：${path}\n${names.join("\n")}\n将删除网盘中的原文件；文件夹内的内容也会删除。工作台无法撤销。`,
+    [],
+    true,
+    async (_, password) => {
+      const owner = viewEpoch;
+      let count = 0;
+      let failure;
+      try {
+        for (const name of [...remaining]) {
+          await rawAction("remove", {
+            path,
+            name,
+            secondary_password: password,
+          });
+          selectedFiles.delete(name);
+          remaining.shift();
+          count++;
+        }
+      } catch (error) {
+        failure = error;
+      }
+      if (owner === viewEpoch && activeView === "files")
+        await refreshFiles().catch(showError);
+      if (failure) {
+        $("dialog-description").textContent =
+          `剩余 ${remaining.length} 项：\n${remaining.join("\n")}\n重试只会处理这些项目。`;
+        throw new Error(
+          `本次已删除 ${count} 项，其余未完成：${failure.message}`,
         );
       }
-      filter.addEventListener("change", draw);
-      draw();
-      break;
-    }
-    case "tasks": {
-      const view = panel(content, "下载任务 · 每 30 秒更新");
-      taskPanel = view.body;
-      renderTasks(data, taskPanel);
-      content.append(button("立即更新", () => pollTasks(true)));
-      if (!taskTimer) taskTimer = setInterval(() => pollTasks(false), 30000);
-      break;
-    }
-    default:
-      content.append(el("p", "操作已完成。"));
+      notice(`已删除 ${count} 个项目。`);
+    },
+  );
+}
+function render(data) {
+  if (data.kind === "message") {
+    notice(data.text);
+    return;
   }
-  scrollChat();
+  if (data.kind === "file") {
+    openOperation(
+      data.name,
+      `文件大小：${size(data.size)}`,
+      [],
+      false,
+      async () => {},
+    );
+    const link = data.url && safeLink(data.url, "打开 / 下载文件 ↗");
+    $("dialog-fields").append(link || el("p", "此存储未提供可用直链。"));
+    $("dialog-submit").textContent = "关闭";
+    return;
+  }
+  $("view-content").replaceChildren();
+  if (data.kind === "storages") {
+    currentPath = "";
+    const view = tablePanel("我的存储", "选择一个存储空间，开始浏览文件。");
+    view.body.classList.add("storage-grid");
+    for (const item of data.items) {
+      const card = viewLink("", "files", item.mount_path || "/");
+      card.className = "storage-card";
+      card.append(
+        el("span", "▤", "storage-symbol"),
+        el("strong", item.mount_path || "/"),
+        el("small", item.disabled ? "已停用" : item.remark || "浏览文件 →"),
+      );
+      if (item.disabled) {
+        card.removeAttribute("href");
+        card.setAttribute("aria-disabled", "true");
+      }
+      view.body.append(card);
+    }
+    if (!data.items.length)
+      view.body.append(
+        el("p", "暂无可用存储，请先在 OpenList 中添加存储。", "empty"),
+      );
+    view.heading.append(viewLink("浏览根目录", "files", "/"));
+  } else if (data.kind === "files") {
+    if (data.path !== currentPath) {
+      fileFilter = "";
+      selectedFiles.clear();
+    }
+    currentPath = data.path;
+    lastFiles = data;
+    const valid = new Set(data.items.map((item) => item.name));
+    for (const name of selectedFiles)
+      if (!valid.has(name)) selectedFiles.delete(name);
+    drawFiles(data);
+  } else if (data.kind === "search") {
+    lastSearch = data;
+    drawSearch(data);
+  } else if (data.kind === "tasks") {
+    lastTasks = data;
+    drawTasks(data);
+    if (!taskTimer) taskTimer = setInterval(() => pollTasks(false), 30000);
+  }
+}
+function drawFiles(data) {
+  $("view-content").replaceChildren();
+  $("view-content").append(breadcrumbs(data.path));
+  const folderCount = data.items.filter((item) => item.is_dir).length;
+  const view = tablePanel(
+    data.path.split("/").filter(Boolean).at(-1) || "根目录",
+    `${folderCount} 个文件夹 · ${data.items.length - folderCount} 个文件`,
+  );
+  const tools = el("div", null, "toolbar-actions");
+  tools.append(
+    button("＋ 新建文件夹", () =>
+      openOperation(
+        "新建文件夹",
+        `位置：${data.path}`,
+        [{ name: "name", label: "文件夹名称", required: true }],
+        true,
+        async (values, password) => {
+          await rawAction("mkdir", {
+            path: data.path,
+            name: values.name,
+            secondary_password: password,
+          });
+          if (activeView === "files" && currentPath === data.path)
+            await refreshFiles().catch(showError);
+          notice("文件夹已创建。");
+        },
+      ),
+    ),
+    button("上传文件", () => uploadDialog(data.path)),
+    button("刷新", refreshFiles),
+  );
+  view.heading.append(tools);
+  const toolbar = el("div", null, "list-toolbar");
+  const filter = el("input", null, "file-filter");
+  filter.type = "search";
+  filter.placeholder = "筛选当前目录中的文件…";
+  filter.setAttribute("aria-label", "筛选当前目录");
+  filter.value = fileFilter;
+  toolbar.append(
+    filter,
+    createSelect(
+      "排序",
+      [
+        ["name", "名称 A → Z"],
+        ["size", "文件大小 ↓"],
+      ],
+      fileSort,
+      (value) => {
+        fileSort = value;
+        pages.delete(`files:${data.path}`);
+        drawRows();
+      },
+    ),
+  );
+  const selection = el("div", null, "selection-bar");
+  const rows = el("div");
+  view.body.append(toolbar, selection, rows);
+  function drawRows() {
+    const items = data.items
+      .filter((item) =>
+        item.name.toLocaleLowerCase().includes(fileFilter.toLocaleLowerCase()),
+      )
+      .sort(
+        (a, b) =>
+          Number(b.is_dir) - Number(a.is_dir) ||
+          (fileSort === "size" ? b.size - a.size : 0) ||
+          a.name.localeCompare(b.name, "zh-CN"),
+      );
+    selection.replaceChildren();
+    const label = el("label", null, "select-all");
+    const all = el("input");
+    all.type = "checkbox";
+    all.checked =
+      items.length > 0 && items.every((item) => selectedFiles.has(item.name));
+    all.indeterminate =
+      !all.checked && items.some((item) => selectedFiles.has(item.name));
+    all.disabled = !items.length;
+    all.addEventListener("change", () => {
+      for (const item of items)
+        all.checked
+          ? selectedFiles.add(item.name)
+          : selectedFiles.delete(item.name);
+      drawRows();
+    });
+    label.append(all, document.createTextNode("选择筛选结果"));
+    selection.append(
+      label,
+      el(
+        "span",
+        selectedFiles.size
+          ? `已选 ${selectedFiles.size} 项`
+          : `${items.length} 项`,
+        "muted",
+      ),
+    );
+    if (selectedFiles.size)
+      selection.append(
+        button(
+          "删除所选",
+          () => deleteFiles(data.path, [...selectedFiles]),
+          "chip danger",
+        ),
+        button("取消选择", () => {
+          selectedFiles.clear();
+          drawRows();
+        }),
+      );
+    paged(
+      rows,
+      items,
+      (item) => {
+        const row = el("div", null, "file-row");
+        const check = el("input", null, "row-check");
+        check.type = "checkbox";
+        check.checked = selectedFiles.has(item.name);
+        check.setAttribute("aria-label", `选择 ${item.name}`);
+        check.addEventListener("change", () => {
+          check.checked
+            ? selectedFiles.add(item.name)
+            : selectedFiles.delete(item.name);
+          drawRows();
+        });
+        const path = childPath(data.path, item.name);
+        const main = item.is_dir
+          ? viewLink(item.name, "files", path)
+          : button(
+              item.name,
+              () => perform("file", { path }),
+              "file-open row-main",
+            );
+        main.className = "file-open row-main";
+        main.append(el("small", item.is_dir ? "文件夹" : "文件"));
+        const more = el("details", null, "row-menu");
+        const summary = el("summary", "•••");
+        summary.setAttribute("aria-label", `${item.name} 的更多操作`);
+        more.append(
+          summary,
+          button(
+            "删除",
+            () => deleteFiles(data.path, [item.name]),
+            "chip danger",
+          ),
+        );
+        row.append(
+          check,
+          el("span", item.is_dir ? "▱" : "▧", "row-icon"),
+          main,
+          el("span", item.is_dir ? "—" : size(item.size), "file-size"),
+          more,
+        );
+        return row;
+      },
+      fileFilter
+        ? "没有匹配的文件，请换个关键词。"
+        : "这个目录还是空的，可以上传文件或新建文件夹。",
+      `files:${data.path}`,
+    );
+  }
+  filter.addEventListener("input", () => {
+    fileFilter = filter.value;
+    pages.delete(`files:${data.path}`);
+    drawRows();
+  });
+  drawRows();
+}
+function drawSearch(data) {
+  $("view-content").replaceChildren();
+  const view = tablePanel(
+    "寻找下一份资源",
+    "搜索已配置的网盘与资源来源，找到后可直接提交下载。",
+  );
+  const form = el("form", null, "search-form");
+  const input = el("input");
+  input.type = "search";
+  input.required = true;
+  input.maxLength = 512;
+  input.placeholder = "输入资源名称或关键词…";
+  input.setAttribute("aria-label", "资源关键词");
+  input.value = searchKeyword;
+  input.addEventListener("input", () => {
+    searchKeyword = input.value;
+  });
+  const submit = el("button", "搜索资源", "primary compact");
+  submit.type = "submit";
+  form.append(input, submit);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    searchKeyword = input.value.trim();
+    if (!searchKeyword) return;
+    searchType = "";
+    pages.delete("search");
+    submit.disabled = true;
+    try {
+      await perform("search", { keyword: searchKeyword });
+    } catch (error) {
+      showError(error);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  view.body.append(form);
+  if (!data) {
+    view.body.append(
+      el(
+        "div",
+        "输入关键词开始搜索，结果会保留在这里，切换页面也不丢失。",
+        "empty search-empty",
+      ),
+    );
+    return;
+  }
+  if (data.warnings?.length)
+    view.body.append(el("p", data.warnings.join("；"), "inline-warning"));
+  const controls = el("div", null, "search-controls");
+  const resultRows = el("div");
+  const count = el("span", "", "muted");
+  controls.append(
+    count,
+    createSelect(
+      "筛选网盘类型",
+      [
+        ["", "全部类型"],
+        ...[...new Set(data.items.map((x) => x.pan_type))]
+          .sort()
+          .map((x) => [x, x]),
+      ],
+      searchType,
+      (value) => {
+        searchType = value;
+        pages.delete("search");
+        draw();
+      },
+    ),
+  );
+  view.body.append(controls, resultRows);
+  function draw() {
+    const items = data.items.filter(
+      (item) => !searchType || item.pan_type === searchType,
+    );
+    count.textContent = `“${data.keyword || searchKeyword}” · ${items.length} 个结果`;
+    paged(
+      resultRows,
+      items,
+      (item) => {
+        const row = el("div", null, "search-row");
+        const main = el("div", null, "row-main");
+        main.append(
+          el("strong", item.name || "未命名资源"),
+          el(
+            "small",
+            [
+              item.pan_type,
+              item.size,
+              item.password ? `提取码：${item.password}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          ),
+        );
+        const link = safeLink(item.url, "查看来源 ↗");
+        if (link) main.append(link);
+        row.append(
+          el("span", "↗", "row-icon"),
+          main,
+          button("提交下载", () => downloadDialog(item.url)),
+        );
+        return row;
+      },
+      "没有匹配的资源，请尝试其他关键词或搜索源。",
+      "search",
+    );
+  }
+  draw();
+}
+function drawTasks(data) {
+  $("view-content").replaceChildren();
+  const view = tablePanel("下载队列", "每 30 秒自动更新 · 页面切换后暂停更新");
+  const tools = el("div", null, "toolbar-actions");
+  tools.append(
+    button("立即更新", () => pollTasks(true)),
+    button("＋ 新建下载", () => downloadDialog(), "primary compact"),
+  );
+  view.heading.append(tools);
+  const tabs = el("div", null, "task-tabs");
+  const counts = {
+    all: data.undone.length + data.done.length,
+    running: data.undone.length,
+    done: data.done.filter((x) => !x.error).length,
+    failed: data.done.filter((x) => x.error).length,
+  };
+  for (const [key, label] of [
+    ["all", "全部"],
+    ["running", "进行中"],
+    ["done", "已结束"],
+    ["failed", "失败"],
+  ]) {
+    const tab = button(
+      `${label} ${counts[key]}`,
+      () => {
+        taskFilter = key;
+        pages.delete("tasks");
+        drawTasks(lastTasks);
+      },
+      "task-tab",
+    );
+    tab.setAttribute("aria-pressed", String(taskFilter === key));
+    tabs.append(tab);
+  }
+  taskPanel = el("div");
+  view.body.append(tabs, taskPanel);
+  renderTasks(data, taskPanel);
 }
 function renderTasks(data, target) {
-  const currentDone = new Set(data.done.map((t) => t.id));
-  if (knownDone) {
-    const added = data.done.filter((t) => !knownDone.has(t.id));
-    if (added.length)
-      message(`有 ${added.length} 个下载任务已结束，请在任务列表查看结果。`);
-  }
-  knownDone = currentDone;
   const items = [
     ...data.undone.map((t) => ({ ...t, finished: false })),
     ...data.done.map((t) => ({ ...t, finished: true })),
-  ];
+  ].filter(
+    (t) =>
+      taskFilter === "all" ||
+      (taskFilter === "running"
+        ? !t.finished
+        : taskFilter === "failed"
+          ? t.finished && t.error
+          : t.finished && !t.error),
+  );
   paged(
     target,
     items,
@@ -405,15 +765,22 @@ function renderTasks(data, target) {
         el("strong", task.name),
         el(
           "small",
-          task.error || task.status || (task.finished ? "任务结束" : "进行中"),
+          task.error ||
+            task.status ||
+            (task.finished ? "任务已结束" : "正在下载"),
         ),
       );
       const progress = el("progress");
       progress.max = 100;
       progress.value = Math.min(100, Math.max(0, Number(task.progress) || 0));
-      progress.setAttribute("aria-label", "下载进度");
+      progress.setAttribute("aria-label", `${task.name} 下载进度`);
       if (!task.finished) main.append(progress);
       row.append(
+        el(
+          "span",
+          task.error ? "!" : task.finished ? "✓" : "↓",
+          `task-symbol ${task.error ? "failed" : ""}`,
+        ),
         main,
         el(
           "span",
@@ -427,7 +794,8 @@ function renderTasks(data, target) {
       );
       return row;
     },
-    "暂无下载任务，可以先提交一个链接。",
+    "这里暂无任务。可以提交下载，或切换其他状态查看。",
+    "tasks",
   );
 }
 let polling = false;
@@ -435,16 +803,26 @@ async function pollTasks(manual) {
   if (
     polling ||
     !account ||
-    !taskPanel?.isConnected ||
+    activeView !== "tasks" ||
     (!manual && document.hidden)
   )
     return;
   polling = true;
+  const owner = viewEpoch;
+  const request = ++readEpoch;
   try {
     const data = await rawAction("tasks");
-    if (taskPanel?.isConnected) renderTasks(data, taskPanel);
-  } catch (e) {
-    if (manual) showError(e);
+    if (
+      owner === viewEpoch &&
+      request === readEpoch &&
+      activeView === "tasks"
+    ) {
+      lastTasks = data;
+      drawTasks(data);
+      if (manual) notice("任务状态已更新。");
+    }
+  } catch (error) {
+    if (manual && owner === viewEpoch) showError(error);
   } finally {
     polling = false;
   }
@@ -454,6 +832,9 @@ function openOperation(title, description, fields, sensitive, action) {
   if (dialogPending || !account) return;
   dialogEpoch++;
   $("dialog-title").textContent = title;
+  $("dialog-submit").textContent = title.startsWith("删除")
+    ? "确认删除"
+    : "确认";
   $("dialog-description").textContent = description;
   $("dialog-fields").replaceChildren();
   $("dialog-error").textContent = "";
@@ -570,7 +951,7 @@ async function downloadDialog(urls = "") {
       );
       // A failed status refresh must not leave the submitted download dialog
       // open: retrying that form would submit the download a second time.
-      await perform("tasks").catch(showError);
+      await route("tasks");
     },
   );
 }
@@ -615,7 +996,8 @@ function uploadDialog(path) {
         );
         render(result);
       });
-      await perform("browse", { path }).catch(showError);
+      if (activeView === "files" && currentPath === path)
+        await perform("browse", { path }).catch(showError);
     },
   );
 }
@@ -670,28 +1052,25 @@ async function command(text) {
   const argument = match ? (match[2] || "").trim() : text;
   switch (verb) {
     case "/browse":
-      await perform(
-        argument ? "browse" : "storages",
-        argument ? { path: argument } : {},
-        text,
-      );
+      await route("files", argument || "");
       break;
     case "/search":
-      if (!argument)
-        openOperation(
-          "搜索网盘",
-          "在已配置的搜索源中寻找资源。",
-          [{ name: "keyword", label: "关键词", required: true }],
-          false,
-          (values) => perform("search", values, `搜索 ${values.keyword}`),
-        );
-      else await perform("search", { keyword: argument }, text);
+      searchKeyword = argument;
+      if (activeView !== "search") {
+        if (globalThis.location) history.pushState(null, "", "#search");
+        setView("search");
+      }
+      if (argument) {
+        searchType = "";
+        pages.delete("search");
+        await perform("search", { keyword: argument });
+      } else drawSearch(lastSearch);
       break;
     case "/download":
       await downloadDialog(argument);
       break;
     case "/tasks":
-      await perform("tasks", {}, text);
+      await route("tasks");
       break;
     case "/refresh":
       refreshDialog(argument || account.download_path);
@@ -700,12 +1079,13 @@ async function command(text) {
       await settingsDialog();
       break;
     case "/help":
+      route("commands");
       message(
         "/search 关键词 — 搜索网盘资源\n/browse [路径] — 浏览存储与文件\n/download [链接] — 新建离线下载\n/tasks — 查看任务，页面打开时自动更新\n/refresh [路径] — 刷新缓存\n/settings — 下载和搜索源设置\n\n普通文字会作为搜索关键词。浏览目录后，可以上传、删除文件或新建文件夹。这里仅处理 OpenList 功能，不提供通用 AI 对话。\n\n会话最长 8 小时，对话仅保留在当前页面；关闭或刷新页面会清空。文件任务仍由 OpenList 继续执行。",
       );
       break;
     default:
-      message("不支持这个命令。输入 /help 查看工作台支持的操作。");
+      notice("不支持这个命令。输入 /help 查看支持的操作。", true);
   }
 }
 const commandCatalog = [
@@ -735,14 +1115,19 @@ function highlightSuggestion() {
     node.setAttribute("aria-selected", String(index === suggestionIndex));
     if (index === suggestionIndex) {
       $("message").setAttribute("aria-activedescendant", node.id);
-      node.scrollIntoView({block: "nearest"});
+      node.scrollIntoView({ block: "nearest" });
     }
   });
 }
 function updateSuggestions() {
   const value = $("message").value.toLowerCase();
-  suggestions = /^\/\S*$/.test(value) ? commandCatalog.filter(([name]) => name.startsWith(value)) : [];
-  if (!suggestions.length) { hideSuggestions(); return; }
+  suggestions = /^\/\S*$/.test(value)
+    ? commandCatalog.filter(([name]) => name.startsWith(value))
+    : [];
+  if (!suggestions.length) {
+    hideSuggestions();
+    return;
+  }
   suggestionIndex = 0;
   const list = $("command-suggestions");
   list.replaceChildren();
@@ -751,7 +1136,7 @@ function updateSuggestions() {
     option.id = `command-option-${index}`;
     option.setAttribute("role", "option");
     option.append(el("strong", name), el("span", description));
-    option.addEventListener("pointerdown", event => event.preventDefault());
+    option.addEventListener("pointerdown", (event) => event.preventDefault());
     option.addEventListener("click", () => selectSuggestion(index));
     list.append(option);
   });
@@ -761,15 +1146,22 @@ function updateSuggestions() {
 }
 $("message").addEventListener("input", updateSuggestions);
 $("message").addEventListener("blur", hideSuggestions);
-$("message").addEventListener("keydown", event => {
+$("message").addEventListener("keydown", (event) => {
   if (event.isComposing || $("command-suggestions").hidden) return;
-  if (event.key === "Escape") { event.preventDefault(); hideSuggestions(); }
-  else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+  if (event.key === "Escape") {
     event.preventDefault();
-    suggestionIndex = (suggestionIndex + (event.key === "ArrowDown" ? 1 : -1) + suggestions.length) % suggestions.length;
+    hideSuggestions();
+  } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    suggestionIndex =
+      (suggestionIndex +
+        (event.key === "ArrowDown" ? 1 : -1) +
+        suggestions.length) %
+      suggestions.length;
     highlightSuggestion();
   } else if (event.key === "Enter" || event.key === "Tab") {
-    event.preventDefault(); selectSuggestion(suggestionIndex);
+    event.preventDefault();
+    selectSuggestion(suggestionIndex);
   }
 });
 document
@@ -798,7 +1190,7 @@ $("login-form").addEventListener("submit", async (event) => {
   try {
     await api("/api/login", values);
     await loadSession();
-    $("message").focus();
+    if (typeof window !== "undefined") await readRoute();
   } catch (e) {
     $("login-error").textContent = e.message;
   } finally {
@@ -822,12 +1214,36 @@ function clearChat() {
     .forEach((node) => node.remove());
   $("welcome").hidden = false;
   taskPanel = null;
-  knownDone = null;
   clearInterval(taskTimer);
   taskTimer = null;
 }
 $("clear-chat").addEventListener("click", clearChat);
+$("mobile-logout").addEventListener("click", () => $("logout").click());
 const bootstrapEpoch = authEpoch;
-loadSession().catch(() => {
-  if (bootstrapEpoch === authEpoch) loggedOut();
-});
+loadSession()
+  .then((ready) => {
+    if (ready && typeof window !== "undefined") readRoute();
+  })
+  .catch(() => {
+    if (bootstrapEpoch === authEpoch) loggedOut();
+  });
+
+if (typeof window !== "undefined") {
+  window.addEventListener("hashchange", readRoute);
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest("a[href^='#']");
+    if (
+      !link ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.altKey ||
+      event.button !== 0
+    )
+      return;
+    if (link.hash === location.hash) {
+      event.preventDefault();
+      readRoute();
+    }
+  });
+}
