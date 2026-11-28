@@ -92,6 +92,8 @@ pub struct SmartStrmConfig {
 pub struct PostDownloadConfig {
     #[serde(default)]
     pub organize_by_code: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emby_merge_root: Option<String>,
     pub path_prefix: String,
     pub smartstrm_task_log: std::path::PathBuf,
     pub emby_url: String,

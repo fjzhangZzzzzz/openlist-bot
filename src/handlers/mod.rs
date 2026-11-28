@@ -1,5 +1,6 @@
 pub mod config_download;
 pub mod download;
+pub mod emby_versions;
 pub mod file_refresh;
 pub mod help;
 pub mod offline_download;

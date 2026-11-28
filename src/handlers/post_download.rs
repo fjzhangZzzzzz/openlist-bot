@@ -3,7 +3,6 @@ use crate::{
     config::{PostDownloadConfig, SmartStrmConfig},
     utils::path_is_within,
 };
-use reqwest::header::HeaderValue;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::{sleep, timeout};
@@ -13,7 +12,7 @@ use url::Url;
 const SMARTSTRM_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl PostDownloadConfig {
-    fn emby_endpoint(&self) -> Result<Url, &'static str> {
+    pub(super) fn emby_api_base(&self) -> Result<Url, &'static str> {
         let base = Url::parse(self.emby_url.trim()).map_err(|_| "Invalid Emby URL")?;
         if !matches!(base.scheme(), "http" | "https")
             || base.host_str().is_none()
@@ -26,9 +25,9 @@ impl PostDownloadConfig {
         }
         let base = base.as_str().trim_end_matches('/');
         let path = if base.ends_with("/emby") {
-            "/Library/Refresh"
+            "/"
         } else {
-            "/emby/Library/Refresh"
+            "/emby/"
         };
         Url::parse(&format!("{base}{path}")).map_err(|_| "Invalid Emby refresh endpoint")
     }
@@ -45,7 +44,15 @@ impl PostDownloadConfig {
         {
             return Err("Configure the SmartStrm task log and Emby API key file");
         }
-        self.emby_endpoint()?;
+        if let Some(root) = &self.emby_merge_root {
+            if !self.organize_by_code
+                || !is_absolute_openlist_path(root)
+                || root.trim_end_matches('/').is_empty()
+            {
+                return Err("emby_merge_root requires an absolute library subdirectory and organize_by_code");
+            }
+        }
+        self.emby_api_base()?;
         Ok(())
     }
 
@@ -188,25 +195,20 @@ pub async fn refresh(
             "Enable SmartStrm and select a download path within post_download.path_prefix".into(),
         );
     }
-    let endpoint = config.emby_endpoint()?;
-    let key = tokio::fs::read_to_string(&config.emby_api_key_file)
-        .await
-        .map_err(|_| "Cannot read Emby API key file")?;
-    let mut token = HeaderValue::from_str(key.trim()).map_err(|_| "Invalid Emby API key")?;
-    if token.is_empty() {
-        return Err("Emby API key is empty".into());
-    }
-    token.set_sensitive(true);
+    let emby = super::emby_versions::Emby::new(webhook_client, config).await?;
     let (_, task) = smartstrm.target()?;
     let mut log = TaskLog::open(&config.smartstrm_task_log, &task).await?;
     log.wait_until_idle(&task).await?;
-    let removed = if config.organize_by_code && !downloads.is_empty() {
+    let archived = if config.organize_by_code && !downloads.is_empty() {
         super::organize_downloads::organize(openlist, &config.path_prefix, downloads, None, true)
             .await?
     } else {
-        BTreeSet::new()
+        super::organize_downloads::Outcome::default()
     };
-    for path in paths.iter().filter(|path| !removed.contains(*path)) {
+    for path in paths
+        .iter()
+        .filter(|path| !archived.removed.contains(*path))
+    {
         openlist
             .fs_list_refresh(path)
             .await
@@ -223,20 +225,18 @@ pub async fn refresh(
     log.wait_for_run(&task).await?;
     info!("Post-download SmartStrm generation completed");
 
-    let response = webhook_client
-        .post(endpoint)
-        .header("X-Emby-Token", token)
-        .header(reqwest::header::CONTENT_LENGTH, "0")
-        .send()
-        .await
-        .map_err(|error| format!("Emby refresh request failed: {}", error.without_url()))?;
-    if response.status() != reqwest::StatusCode::NO_CONTENT {
-        return Err(format!(
-            "Emby refresh returned HTTP {} instead of 204",
-            response.status().as_u16()
-        ));
+    if let Some(root) = config
+        .emby_merge_root
+        .as_deref()
+        .filter(|_| !archived.codes.is_empty())
+    {
+        emby.scan(true).await?;
+        info!("Post-download Emby library scan completed");
+        emby.group(root, &archived.codes).await?;
+    } else {
+        emby.scan(false).await?;
+        info!("Post-download Emby library scan accepted");
     }
-    info!("Post-download Emby library scan accepted");
     Ok(())
 }
 
@@ -330,6 +330,7 @@ mod tests {
                 },
                 &PostDownloadConfig {
                     organize_by_code: false,
+                    emby_merge_root: None,
                     path_prefix: "/media".into(),
                     smartstrm_task_log: log,
                     emby_url: base,

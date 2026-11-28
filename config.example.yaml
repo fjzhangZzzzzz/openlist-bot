@@ -58,4 +58,5 @@ smartstrm:
 #   organize_by_code: false  # true 时在 SmartStrm 扫描前移动网盘源视频
 #   smartstrm_task_log: "/app/smartstrm-tasks/115.log"
 #   emby_url: "http://emby:8096"
+#   emby_merge_root: "/media/strm"  # 可选，Emby 容器内允许自动合并海报的目录
 #   emby_api_key_file: "/run/secrets/emby_api_key"

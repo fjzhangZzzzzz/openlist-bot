@@ -13,7 +13,7 @@ static CODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)FC2[-_ ]+PPV[-_ ]+[0-9]{5,9}|[A-Z]{2,10}[-_][0-9]{3,5}").unwrap()
 });
 
-fn number(name: &str) -> Option<(String, std::ops::Range<usize>)> {
+pub(super) fn number(name: &str) -> Option<(String, std::ops::Range<usize>)> {
     let mut result = None;
     for hit in CODE_PATTERN.find_iter(name) {
         let before = name[..hit.start()].chars().last();
@@ -142,13 +142,19 @@ impl Listings<'_> {
     }
 }
 
+#[derive(Default)]
+pub struct Outcome {
+    pub removed: BTreeSet<String>,
+    pub codes: BTreeSet<String>,
+}
+
 pub async fn organize(
     client: &OpenListClient,
     root: &str,
     downloads: &[Download],
     requested_code: Option<&str>,
     apply: bool,
-) -> Result<BTreeSet<String>, String> {
+) -> Result<Outcome, String> {
     let root = root.trim_end_matches('/');
     let mut listing = Listings {
         client,
@@ -240,7 +246,10 @@ pub async fn organize(
         "OpenList number grouping plan"
     );
     if !apply {
-        return Ok(BTreeSet::new());
+        return Ok(Outcome {
+            removed: BTreeSet::new(),
+            codes,
+        });
     }
     for path in &missing {
         client
@@ -329,7 +338,7 @@ pub async fn organize(
         empty_directories_removed = removed.len(),
         "OpenList number grouping verified"
     );
-    Ok(removed)
+    Ok(Outcome { removed, codes })
 }
 
 fn has_companions_or_parts(stem: &str, entries: &[FileItem]) -> bool {

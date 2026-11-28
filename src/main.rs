@@ -352,6 +352,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await?;
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("group-emby-versions") {
+        let codes: std::collections::BTreeSet<_> = std::env::args().skip(2).collect();
+        if codes.is_empty() {
+            return Err("Usage: group-emby-versions NUMBER [NUMBER ...]".into());
+        }
+        let post_download = config
+            .post_download
+            .as_ref()
+            .ok_or("post_download is not configured")?;
+        let root = post_download
+            .emby_merge_root
+            .as_deref()
+            .ok_or("emby_merge_root is not configured")?;
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .init();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let emby = handlers::emby_versions::Emby::new(&client, post_download).await?;
+        emby.scan(true).await?;
+        emby.group(root, &codes).await?;
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("test-post-download-refresh") {
         let post_download = config
             .post_download

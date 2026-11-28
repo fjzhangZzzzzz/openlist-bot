@@ -171,6 +171,7 @@ post_download:
   organize_by_code: false
   smartstrm_task_log: "/app/smartstrm-tasks/115.log"
   emby_url: "http://emby:8096"
+  # emby_merge_root: "/media/strm"  # 可选，填写 Emby 容器内的媒体库路径
   emby_api_key_file: "/run/secrets/emby_api_key"
 ```
 
@@ -186,6 +187,12 @@ post_download:
 将 `post_download.organize_by_code` 设为 `true`，Bot 在 OpenList 报告下载成功后、触发 SmartStrm 之前移动网盘源视频。该功能适用于直接保存到目标目录的离线下载。Bot 根据任务起始时间及文件名识别新下载，再检查同番号的源目录，将确认的版本放入 `<下载根>/<番号>/<番号> - <版本>.<扩展名>`。文件名冲突时追加数字，保留各版本。分段视频和带匹配字幕或 NFO 的作品需要人工处理。源文件移动后会验证目标文件，仅清理本次归档后确认已经为空的旧源目录。源目录仍有其他文件时会保留。SmartStrm 会从归档后的路径生成。
 
 归档范围由 `path_prefix` 限定，开启后仍需重建 Bot 容器。历史下载不会自动批量移动。可以在容器内用 `./openlist-bot organize-downloads ABC-123` 预览指定番号的移动数量，追加 `--apply` 才移动实际文件。
+
+### 在 Emby 合并海报
+
+启用按番号归档后，可配置 `post_download.emby_merge_root` 为同一批媒体在 Emby 容器内的绝对路径。Bot 会等 Emby 扫描完成，再检查本次下载涉及的番号；用户视图已经是一张海报的作品会跳过。旧版本仍分散且 Emby 显示多张海报时，Bot 会核对播放版本及元数据，调用 Emby 的合并版本接口，并确认最终保留全部播放版本。标记为分段或元数据冲突的作品留待人工判断。继续使用已有 Emby API Key。
+
+手动执行 `./openlist-bot group-emby-versions ABC-123` 会扫描 Emby 并尝试合并指定番号，适用于补处理单个作品。
 
 ## 仅联动 SmartStrm
 
