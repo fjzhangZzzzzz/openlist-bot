@@ -113,7 +113,7 @@ impl Listings<'_> {
             }
             let items = self
                 .client
-                .fs_list_refresh(path)
+                .fs_list_refresh_verified(path)
                 .await
                 .map_err(|_| "Could not refresh an OpenList directory for number grouping")?;
             self.dirs.insert(path.into(), items);
@@ -148,7 +148,7 @@ pub async fn organize(
     downloads: &[Download],
     requested_code: Option<&str>,
     apply: bool,
-) -> Result<(), String> {
+) -> Result<BTreeSet<String>, String> {
     let root = root.trim_end_matches('/');
     let mut listing = Listings {
         client,
@@ -240,7 +240,7 @@ pub async fn organize(
         "OpenList number grouping plan"
     );
     if !apply {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     for path in &missing {
         client
@@ -267,7 +267,7 @@ pub async fn organize(
     let mut confirmed = BTreeMap::new();
     for dir in &changed {
         let items = client
-            .fs_list_refresh(dir)
+            .fs_list_refresh_verified(dir)
             .await
             .map_err(|_| "Could not verify grouped files in OpenList")?;
         confirmed.insert(dir.clone(), items);
@@ -284,14 +284,52 @@ pub async fn organize(
             return Err("OpenList did not confirm a grouped file at its new location".into());
         }
     }
-    if !moves.is_empty() && !confirmed.contains_key(root) {
+    let mut old_folders = BTreeSet::new();
+    let destinations: BTreeSet<_> = moves.iter().map(|action| action.target.as_str()).collect();
+    for action in &moves {
+        let mut source = action.source.as_str();
+        while source != root && !destinations.contains(source) {
+            old_folders.insert(source);
+            source = source.rsplit_once('/').expect("managed absolute path").0;
+        }
+    }
+    let mut old_folders: Vec<_> = old_folders.into_iter().collect();
+    old_folders.sort_unstable_by_key(|path| std::cmp::Reverse(path.len()));
+    let mut removed = BTreeSet::new();
+    for source in old_folders {
+        // Force a fresh check after moves and after pruning any child directory.
+        let entries = client
+            .fs_list_refresh_verified(source)
+            .await
+            .map_err(|_| "Could not check whether an old source directory is empty")?;
+        if entries.is_empty() {
+            let (parent, name) = source.rsplit_once('/').expect("managed absolute path");
+            client
+                .fs_remove(parent, vec![name.to_owned()])
+                .await
+                .map_err(|_| "Could not remove an empty source directory after grouping")?;
+            let siblings = client
+                .fs_list_refresh_verified(parent)
+                .await
+                .map_err(|_| "Could not verify removal of an empty source directory")?;
+            if siblings.iter().any(|item| item.name == name) {
+                return Err("An empty source directory is still present in OpenList".into());
+            }
+            removed.insert(source.to_owned());
+        }
+    }
+    if !moves.is_empty() {
         client
-            .fs_list_refresh(root)
+            .fs_list_refresh_verified(root)
             .await
             .map_err(|_| "Could not refresh the number grouping root")?;
     }
-    tracing::info!(files = moves.len(), "OpenList number grouping verified");
-    Ok(())
+    tracing::info!(
+        files = moves.len(),
+        empty_directories_removed = removed.len(),
+        "OpenList number grouping verified"
+    );
+    Ok(removed)
 }
 
 fn has_companions_or_parts(stem: &str, entries: &[FileItem]) -> bool {
@@ -448,6 +486,7 @@ mod tests {
                 "/movies".to_owned(),
                 vec![
                     item("new download", true, recent),
+                    item("pure download", true, recent),
                     item("ABC-123", true, None),
                     item("unrelated", true, None),
                 ],
@@ -458,6 +497,10 @@ mod tests {
                     item("ABC-123.mp4", false, None),
                     item("note.txt", false, None),
                 ],
+            ),
+            (
+                "/movies/pure download".into(),
+                vec![item("ABC-123 - 4K.mp4", false, None)],
             ),
             (
                 "/movies/ABC-123".into(),
@@ -503,6 +546,17 @@ mod tests {
                             dirs.get_mut(target).unwrap().push(moved);
                             Json(json!({"code":200,"message":"ok"}))
                         }
+                        "remove" => {
+                            let parent = body["dir"].as_str().unwrap();
+                            let name = body["names"][0].as_str().unwrap();
+                            assert_eq!(name, "pure download");
+                            assert!(dirs[&join(parent, name)].is_empty());
+                            dirs.remove(&join(parent, name));
+                            dirs.get_mut(parent)
+                                .unwrap()
+                                .retain(|item| item.name != name);
+                            Json(json!({"code":200,"message":"ok"}))
+                        }
                         other => panic!("Unexpected filesystem action {other}"),
                     }
                 },
@@ -530,10 +584,18 @@ mod tests {
         server.abort();
         let dirs = inventory.lock().unwrap();
         assert_eq!(dirs["/movies/new download"][0].name, "note.txt");
+        assert!(!dirs.contains_key("/movies/pure download"));
         let versions: Vec<_> = dirs["/movies/ABC-123"]
             .iter()
             .map(|item| item.name.as_str())
             .collect();
-        assert_eq!(versions, ["ABC-123 - MP4.mp4", "ABC-123 - MP4 (2).mp4"]);
+        assert_eq!(
+            versions,
+            [
+                "ABC-123 - MP4.mp4",
+                "ABC-123 - MP4 (2).mp4",
+                "ABC-123 - 4K.mp4"
+            ]
+        );
     }
 }

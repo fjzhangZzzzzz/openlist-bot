@@ -110,7 +110,7 @@ impl OpenListClient {
         &self,
         path: &str,
     ) -> Result<Vec<FileItem>, Box<dyn std::error::Error + Send + Sync>> {
-        self.fs_list_inner(path, false).await
+        self.fs_list_inner(path, false, false).await
     }
 
     /// List a directory and force OpenList to refresh its cache for that path.
@@ -119,13 +119,21 @@ impl OpenListClient {
         &self,
         path: &str,
     ) -> Result<Vec<FileItem>, Box<dyn std::error::Error + Send + Sync>> {
-        self.fs_list_inner(path, true).await
+        self.fs_list_inner(path, true, false).await
+    }
+
+    pub async fn fs_list_refresh_verified(
+        &self,
+        path: &str,
+    ) -> Result<Vec<FileItem>, Box<dyn std::error::Error + Send + Sync>> {
+        self.fs_list_inner(path, true, true).await
     }
 
     async fn fs_list_inner(
         &self,
         path: &str,
         refresh: bool,
+        require_complete_listing: bool,
     ) -> Result<Vec<FileItem>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{}/api/fs/list", self.host.trim_end_matches('/'));
         let body = serde_json::json!({
@@ -158,17 +166,27 @@ impl OpenListClient {
 
         if let Some(data) = val.data {
             if data.is_array() {
-                let items: Vec<FileItem> = serde_json::from_value(data)?;
-                return Ok(items);
-            } else if let Some(content) = data.get("content") {
-                if content.is_array() {
-                    let items: Vec<FileItem> = serde_json::from_value(content.clone())?;
-                    return Ok(items);
+                return Ok(serde_json::from_value(data)?);
+            }
+            if let Some(content) = data.get("content") {
+                let total = data.get("total").and_then(serde_json::Value::as_u64);
+                if let Some(entries) = content.as_array() {
+                    if require_complete_listing
+                        && total.is_some_and(|total| total != entries.len() as u64)
+                    {
+                        return Err("Incomplete OpenList directory listing".into());
+                    }
+                    return Ok(serde_json::from_value(content.clone())?);
+                }
+                if content.is_null() && total == Some(0) {
+                    return Ok(Vec::new());
                 }
             }
         }
-
-        Ok(vec![])
+        if require_complete_listing {
+            return Err("OpenList did not return a verifiable directory listing".into());
+        }
+        Ok(Vec::new())
     }
 
     pub async fn fs_get(

@@ -200,11 +200,13 @@ pub async fn refresh(
     let (_, task) = smartstrm.target()?;
     let mut log = TaskLog::open(&config.smartstrm_task_log, &task).await?;
     log.wait_until_idle(&task).await?;
-    if config.organize_by_code && !downloads.is_empty() {
+    let removed = if config.organize_by_code && !downloads.is_empty() {
         super::organize_downloads::organize(openlist, &config.path_prefix, downloads, None, true)
-            .await?;
-    }
-    for path in paths {
+            .await?
+    } else {
+        BTreeSet::new()
+    };
+    for path in paths.iter().filter(|path| !removed.contains(*path)) {
         openlist
             .fs_list_refresh(path)
             .await
