@@ -19,7 +19,7 @@ pub struct Emby<'a> {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ScheduledTask {
-    key: String,
+    key: Option<String>,
     state: String,
     last_execution_result: Option<Execution>,
 }
@@ -65,15 +65,19 @@ struct ItemPage {
 struct Movie {
     id: String,
     path: Option<String>,
-    #[serde(default)]
-    provider_ids: BTreeMap<String, Option<String>>,
+    provider_ids: Option<BTreeMap<String, Option<String>>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct MovieDetail {
-    #[serde(default)]
-    media_sources: Vec<serde_json::Value>,
+    media_sources: Option<Vec<serde_json::Value>>,
+}
+
+impl MovieDetail {
+    fn version_count(&self) -> usize {
+        self.media_sources.as_ref().map_or(0, Vec::len)
+    }
 }
 
 impl<'a> Emby<'a> {
@@ -122,7 +126,7 @@ impl<'a> Emby<'a> {
         response
             .json()
             .await
-            .map_err(|_| "Could not read Emby API response".into())
+            .map_err(|_| format!("Could not read Emby {path} response"))
     }
 
     async fn post(&self, path: &str, query: &[(&str, &str)]) -> Result<(), String> {
@@ -148,7 +152,7 @@ impl<'a> Emby<'a> {
         let tasks: Vec<ScheduledTask> = self.get("ScheduledTasks", &[]).await?;
         tasks
             .into_iter()
-            .find(|task| task.key == "RefreshLibrary")
+            .find(|task| task.key.as_deref() == Some("RefreshLibrary"))
             .ok_or_else(|| "Emby did not return its library scan task".into())
     }
 
@@ -264,7 +268,7 @@ impl<'a> Emby<'a> {
             let mut roots = Vec::new();
             for item in entries {
                 let detail = self.detail(&view, &item.id).await?;
-                roots.push((&item.id, detail.media_sources.len()));
+                roots.push((&item.id, detail.version_count()));
             }
             if !safe_to_merge(root, code, all, &roots) {
                 tracing::warn!(catalog_number = code, "Skipped ambiguous Emby versions");
@@ -294,8 +298,7 @@ impl<'a> Emby<'a> {
             let items = result
                 .get(code)
                 .ok_or("Merged Emby title was missing from the user view")?;
-            if items.len() != 1
-                || self.detail(&view, &items[0].id).await?.media_sources.len() != *count
+            if items.len() != 1 || self.detail(&view, &items[0].id).await?.version_count() != *count
             {
                 return Err("Emby did not confirm one poster with all playback versions".into());
             }
@@ -378,7 +381,7 @@ fn safe_to_merge(root: &Path, code: &str, all: &[Movie], visible: &[(&String, us
             .get(..prefix.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(&prefix));
         let mut set = BTreeSet::new();
-        for (name, id) in &item.provider_ids {
+        for (name, id) in item.provider_ids.iter().flatten() {
             let Some(id) = id
                 .as_deref()
                 .filter(|id| !id.trim().is_empty() && !matches!(*id, "0" | "tt0000000"))
@@ -410,22 +413,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unrelated_scheduled_tasks_can_omit_the_key() {
+        let tasks: Vec<ScheduledTask> = serde_json::from_str(r#"[{"State":"Idle"},{"Key":"RefreshLibrary","State":"Idle","LastExecutionResult":{"StartTimeUtc":"2026-11-28T05:00:00Z","Status":"Completed"}}]"#).unwrap();
+        assert!(tasks[0].key.is_none());
+        assert_eq!(tasks[1].key.as_deref(), Some("RefreshLibrary"));
+    }
+
+    #[test]
     fn can_append_canonical_download_to_an_existing_group_without_matching_metadata_yet() {
         let root = Path::new("/movies/115");
         let first = Movie {
             id: "1".into(),
             path: Some("/movies/storage/old-a/ABC-123 - 4K.(mp4).strm".into()),
-            provider_ids: BTreeMap::from([("tmdb".into(), Some("123".into()))]),
+            provider_ids: Some(BTreeMap::from([("tmdb".into(), Some("123".into()))])),
         };
         let second = Movie {
             id: "2".into(),
             path: Some("/movies/storage/old-b/ABC-123 - 1080p.(mp4).strm".into()),
-            provider_ids: BTreeMap::from([("Tmdb".into(), Some("123".into()))]),
+            provider_ids: Some(BTreeMap::from([("Tmdb".into(), Some("123".into()))])),
         };
         let incoming = Movie {
             id: "3".into(),
             path: Some("/movies/storage/ABC-123/ABC-123 - 720p.(mp4).strm".into()),
-            provider_ids: BTreeMap::new(),
+            provider_ids: None,
         };
         let mut all = [first, second, incoming];
         let old = "1".to_owned();
@@ -440,11 +450,9 @@ mod tests {
         ));
         assert_eq!(catalog_code(&all[2], root).as_deref(), Some("ABC-123"));
         assert!(catalog_code(&all[2], Path::new("/movies/11")).is_none());
-        all[2]
-            .provider_ids
-            .insert("tmdb".into(), Some("999".into()));
+        all[2].provider_ids = Some(BTreeMap::from([("tmdb".into(), Some("999".into()))]));
         assert!(!safe_to_merge(root, "ABC-123", &all, &visible));
-        all[2].provider_ids.clear();
+        all[2].provider_ids = None;
         all[2].path = Some("/movies/storage/ABC-123/ABC-123 - part2.(mp4).strm".into());
         assert!(!safe_to_merge(root, "ABC-123", &all, &visible));
     }
