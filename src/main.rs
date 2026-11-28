@@ -324,6 +324,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("SmartStrm webhook accepted the configured task");
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("organize-downloads") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let (code, apply) = match args.as_slice() {
+            [code] => (code, false),
+            [code, flag] if flag == "--apply" => (code, true),
+            _ => return Err("Usage: organize-downloads NUMBER [--apply]".into()),
+        };
+        let post_download = config
+            .post_download
+            .as_ref()
+            .ok_or("post_download is not configured")?;
+        if !post_download.organize_by_code {
+            return Err("Set post_download.organize_by_code to enable number grouping".into());
+        }
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .init();
+        let openlist = OpenListClient::new(&config, build_client(&config)?);
+        handlers::organize_downloads::organize(
+            &openlist,
+            &post_download.path_prefix,
+            &[],
+            Some(code),
+            apply,
+        )
+        .await?;
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("test-post-download-refresh") {
         let post_download = config
             .post_download
@@ -344,6 +372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &config.smartstrm,
             post_download,
             &paths,
+            &[],
         )
         .await?;
         return Ok(());

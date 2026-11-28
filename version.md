@@ -1,5 +1,11 @@
 # 版本记录
 
+## v0.3.0
+
+- 支持下载成功后在 OpenList 按番号归档云盘源视频，再执行 SmartStrm 和 Emby 扫描。
+- 同名版本使用不同文件名，移后检查源和目标目录。分段和带配套字幕或 NFO 的作品保留以供人工整理。
+- 新增按号码预览及可选执行的 `organize-downloads NUMBER [--apply]` 命令。
+
 ## v0.2.0
 
 - 在 OpenList 离线下载成功后依次刷新目标目录、运行 SmartStrm 任务并提交 Emby 媒体库扫描。

@@ -14,6 +14,7 @@ pub struct OpenListAPIResponse<T> {
 pub struct FileItem {
     pub name: String,
     pub size: i64,
+    pub created: Option<String>,
     pub is_dir: bool,
     pub modified: Option<String>,
     #[serde(rename = "type")]
@@ -49,11 +50,20 @@ pub struct TaskInfo {
     pub id: String,
     pub name: String,
     pub status: Option<String>,
+    pub state: Option<u8>,
+    pub start_time: Option<String>,
     #[serde(default)]
     pub progress: f64,
     #[serde(default)]
     pub total_bytes: i64,
     pub error: Option<String>,
+}
+
+impl TaskInfo {
+    pub fn succeeded(&self) -> bool {
+        // OpenList's tache StateSucceeded value. Older responses may omit state.
+        self.state.is_none_or(|state| state == 2) && self.error.as_deref().unwrap_or("").is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -389,28 +399,61 @@ impl OpenListClient {
         &self,
         path: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let url = format!("{}/api/fs/mkdir", self.host.trim_end_matches('/'));
-        let body = serde_json::json!({ "path": path });
+        self.fs_mutation("mkdir", serde_json::json!({"path": path}))
+            .await
+    }
 
-        let res = self
+    pub async fn fs_rename(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.fs_mutation(
+            "rename",
+            serde_json::json!({"path": path, "name": name, "overwrite": false}),
+        )
+        .await
+    }
+
+    pub async fn fs_move(
+        &self,
+        source: &str,
+        target: &str,
+        name: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.fs_mutation(
+            "move",
+            serde_json::json!({
+                "src_dir": source, "dst_dir": target, "names": [name], "overwrite": false
+            }),
+        )
+        .await
+    }
+
+    async fn fs_mutation(
+        &self,
+        action: &str,
+        body: serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/fs/{}", self.host.trim_end_matches('/'), action);
+        let response = self
             .client
-            .post(&url)
+            .post(url)
             .headers(self.headers())
             .json(&body)
             .send()
             .await?;
-
-        let status = res.status();
-        let text = res.text().await?;
-        if !status.is_success() {
-            return Err(format!("fs_mkdir failed: {}, body: {}", status, text).into());
+        if !response.status().is_success() {
+            return Err(format!("OpenList {action} HTTP {}", response.status()).into());
         }
-
-        let resp: OpenListAPIResponse<serde_json::Value> = serde_json::from_str(&text)?;
+        let resp: OpenListAPIResponse<serde_json::Value> = response.json().await?;
         if resp.code != 200 {
-            return Err(format!("fs_mkdir API error: {}", resp.message).into());
+            return Err(format!(
+                "OpenList {action} API error {}: {}",
+                resp.code, resp.message
+            )
+            .into());
         }
-
         Ok(())
     }
 

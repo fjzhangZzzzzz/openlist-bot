@@ -37,6 +37,9 @@ impl PostDownloadConfig {
         if !is_absolute_openlist_path(&self.path_prefix) {
             return Err("post_download.path_prefix must be an absolute OpenList path");
         }
+        if self.organize_by_code && self.path_prefix.trim_end_matches('/').is_empty() {
+            return Err("Number grouping requires a dedicated download directory");
+        }
         if self.smartstrm_task_log.as_os_str().is_empty()
             || self.emby_api_key_file.as_os_str().is_empty()
         {
@@ -178,6 +181,7 @@ pub async fn refresh(
     smartstrm: &SmartStrmConfig,
     config: &PostDownloadConfig,
     paths: &BTreeSet<String>,
+    downloads: &[super::organize_downloads::Download],
 ) -> Result<(), String> {
     if !smartstrm.enabled || paths.is_empty() || paths.iter().any(|path| !config.contains(path)) {
         return Err(
@@ -194,6 +198,12 @@ pub async fn refresh(
     }
     token.set_sensitive(true);
     let (_, task) = smartstrm.target()?;
+    let mut log = TaskLog::open(&config.smartstrm_task_log, &task).await?;
+    log.wait_until_idle(&task).await?;
+    if config.organize_by_code && !downloads.is_empty() {
+        super::organize_downloads::organize(openlist, &config.path_prefix, downloads, None, true)
+            .await?;
+    }
     for path in paths {
         openlist
             .fs_list_refresh(path)
@@ -205,7 +215,7 @@ pub async fn refresh(
         "Post-download OpenList refresh completed"
     );
 
-    let mut log = TaskLog::open(&config.smartstrm_task_log, &task).await?;
+    log.read_updates(&task).await?;
     log.wait_until_idle(&task).await?;
     super::smartstrm::trigger(webhook_client, smartstrm).await?;
     log.wait_for_run(&task).await?;
@@ -317,12 +327,14 @@ mod tests {
                     webhook_url: format!("{base}/webhook/test?task=115"),
                 },
                 &PostDownloadConfig {
+                    organize_by_code: false,
                     path_prefix: "/media".into(),
                     smartstrm_task_log: log,
                     emby_url: base,
                     emby_api_key_file: key,
                 },
                 &["/media/115".into()].into_iter().collect(),
+                &[],
             ),
         )
         .await;

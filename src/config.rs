@@ -90,6 +90,8 @@ pub struct SmartStrmConfig {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PostDownloadConfig {
+    #[serde(default)]
+    pub organize_by_code: bool,
     pub path_prefix: String,
     pub smartstrm_task_log: std::path::PathBuf,
     pub emby_url: String,

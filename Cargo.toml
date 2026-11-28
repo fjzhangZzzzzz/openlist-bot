@@ -1,9 +1,11 @@
 [package]
 name = "openlist-bot"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+regex = "1"
 tokio = { version = "1.38", features = ["full"] }
 teloxide = { version = "0.12", features = ["macros"] }
 reqwest = { version = "0.12", features = ["json", "socks"] }

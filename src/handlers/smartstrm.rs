@@ -15,7 +15,7 @@ impl CompletionTracker {
     pub fn observe<'a>(&mut self, tasks: &'a [TaskInfo]) -> Vec<&'a TaskInfo> {
         let mut new = Vec::new();
         for task in tasks {
-            let success = task.error.as_deref().unwrap_or("").is_empty();
+            let success = task.succeeded();
             let previous = self.seen.insert(task.id.clone(), success);
             if self.initialized && (previous.is_none() || previous == Some(false) && success) {
                 new.push(task);
@@ -113,6 +113,8 @@ mod tests {
             id: id.into(),
             name: id.into(),
             status: None,
+            state: None,
+            start_time: None,
             progress: 100.0,
             total_bytes: 0,
             error: error.map(str::to_string),

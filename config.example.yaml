@@ -55,6 +55,7 @@ smartstrm:
 # 可选：下载后串行刷新 OpenList、SmartStrm 和 Emby。变更后重启 Bot。
 # post_download:
 #   path_prefix: "/media/downloads"
+#   organize_by_code: false  # true 时在 SmartStrm 扫描前移动网盘源视频
 #   smartstrm_task_log: "/app/smartstrm-tasks/115.log"
 #   emby_url: "http://emby:8096"
 #   emby_api_key_file: "/run/secrets/emby_api_key"

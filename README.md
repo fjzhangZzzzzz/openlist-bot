@@ -168,6 +168,7 @@ Web 工作台使用独立的文件、搜索和任务视图；目录支持面包�
 ```yaml
 post_download:
   path_prefix: "/media/downloads"
+  organize_by_code: false
   smartstrm_task_log: "/app/smartstrm-tasks/115.log"
   emby_url: "http://emby:8096"
   emby_api_key_file: "/run/secrets/emby_api_key"
@@ -179,6 +180,12 @@ post_download:
 - 串行刷新遇到错误时停止，具体错误见 Bot 容器日志。
 - 执行 `docker exec openlist-bot ./openlist-bot test-post-download-refresh` 可实际刷新目录、运行 SmartStrm 并提交 Emby 扫描。
 - 版本记录见 [version.md](./version.md)。
+
+### 按番号归档
+
+将 `post_download.organize_by_code` 设为 `true`，Bot 在 OpenList 报告下载成功后、触发 SmartStrm 之前移动网盘源视频。该功能适用于直接保存到目标目录的离线下载。Bot 根据任务起始时间及文件名识别新下载，再检查同番号的源目录，将确认的版本放入 `<下载根>/<番号>/<番号> - <版本>.<扩展名>`。文件名冲突时追加数字，保留各版本。分段视频和带匹配字幕或 NFO 的作品需要人工处理。源文件移动后会验证目标文件，已有 SmartStrm 同步任务会在下次运行时从新路径生成。
+
+归档范围由 `path_prefix` 限定，开启后仍需重建 Bot 容器。历史下载不会自动批量移动。可以在容器内用 `./openlist-bot organize-downloads ABC-123` 预览指定番号的移动数量，追加 `--apply` 才移动实际文件。
 
 ## 仅联动 SmartStrm
 

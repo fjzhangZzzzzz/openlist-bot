@@ -266,6 +266,21 @@ pub async fn handle_ods(
     Ok(())
 }
 
+async fn archive_scope_idle(ctx: &BotContext, config: &crate::config::PostDownloadConfig) -> bool {
+    if !config.organize_by_code {
+        return true;
+    }
+    match ctx.openlist.get_offline_download_undone_task().await {
+        Ok(tasks) => !tasks
+            .iter()
+            .any(|task| config.download_path(task).is_some()),
+        Err(_) => {
+            tracing::warn!("Could not check active downloads before number grouping");
+            false
+        }
+    }
+}
+
 pub async fn start_background_notifier(bot: Option<Bot>, ctx: Arc<BotContext>) {
     info!("Starting background task monitor loop");
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -278,7 +293,7 @@ pub async fn start_background_notifier(bot: Option<Bot>, ctx: Arc<BotContext>) {
     // A bounded retry queue coalesces each poll's completions into one scan.
     let mut attempts_left = 0;
     let mut pending_url = String::new();
-    let mut pending_paths = BTreeSet::new();
+    let mut pending_downloads = Vec::new();
     let mut active_refresh: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         interval.tick().await;
@@ -299,17 +314,28 @@ pub async fn start_background_notifier(bot: Option<Bot>, ctx: Arc<BotContext>) {
                 let new_dones = tracker.observe(&done_tasks);
                 if let Some(post_download) = post_download {
                     if webhook.enabled {
-                        pending_paths.extend(
+                        pending_downloads.extend(
                             new_dones
                                 .iter()
-                                .filter(|task| task.error.as_deref().unwrap_or("").is_empty())
-                                .filter_map(|task| post_download.download_path(task))
-                                .map(str::to_owned),
+                                .filter(|task| {
+                                    task.succeeded() && post_download.download_path(task).is_some()
+                                })
+                                .map(|task| (*task).clone()),
                         );
-                        if !pending_paths.is_empty()
+                        if !pending_downloads.is_empty()
                             && active_refresh.as_ref().is_none_or(|job| job.is_finished())
+                            && archive_scope_idle(&ctx, &post_download).await
                         {
-                            let paths = std::mem::take(&mut pending_paths);
+                            let batch = std::mem::take(&mut pending_downloads);
+                            let mut paths = BTreeSet::new();
+                            let mut downloads = Vec::new();
+                            for task in &batch {
+                                if let Some(path) = post_download.download_path(task) {
+                                    paths.insert(path.to_owned());
+                                    downloads
+                                        .push(super::organize_downloads::Download::new(task, path));
+                                }
+                            }
                             let openlist = ctx.openlist.clone();
                             let client = webhook_client.clone();
                             let smartstrm = webhook.clone();
@@ -320,6 +346,7 @@ pub async fn start_background_notifier(bot: Option<Bot>, ctx: Arc<BotContext>) {
                                     &smartstrm,
                                     &post_download,
                                     &paths,
+                                    &downloads,
                                 )
                                 .await
                                 {
@@ -328,13 +355,9 @@ pub async fn start_background_notifier(bot: Option<Bot>, ctx: Arc<BotContext>) {
                             }));
                         }
                     } else {
-                        pending_paths.clear();
+                        pending_downloads.clear();
                     }
-                } else if webhook.enabled
-                    && new_dones
-                        .iter()
-                        .any(|task| task.error.as_deref().unwrap_or("").is_empty())
-                {
+                } else if webhook.enabled && new_dones.iter().any(|task| task.succeeded()) {
                     attempts_left = 3;
                 }
                 // Telegram delivery failure does not prevent the webhook.
