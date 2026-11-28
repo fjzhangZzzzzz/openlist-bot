@@ -51,3 +51,10 @@ proxy:
 smartstrm:
   enabled: false
   webhook_url: ""  # 例如 http://smartstrm:8024/webhook/你的密钥?task=115
+
+# 可选：下载后串行刷新 OpenList、SmartStrm 和 Emby。变更后重启 Bot。
+# post_download:
+#   path_prefix: "/media/downloads"
+#   smartstrm_task_log: "/app/smartstrm-tasks/115.log"
+#   emby_url: "http://emby:8096"
+#   emby_api_key_file: "/run/secrets/emby_api_key"

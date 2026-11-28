@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use tracing::{error, info};
@@ -108,20 +108,21 @@ pub async fn start_od_download_flow(
     Ok(())
 }
 
+pub(crate) fn parse_download_name(name: &str) -> Option<(&str, &str)> {
+    name.split_once("download ")?
+        .1
+        .strip_suffix(')')?
+        .rsplit_once(" to (")
+}
+
 pub fn extract_file_info(name: &str) -> (String, String) {
     let mut filename = "未知".to_string();
     let mut target_path = "/".to_string();
 
-    if name.contains("download ") {
-        if let Some(pos) = name.find("download ") {
-            let part = &name[pos + 9..];
-            if let Some(pos_to) = part.find(" to (") {
-                filename = part[..pos_to].to_string();
-                let path_part = &part[pos_to + 5..];
-                target_path = path_part.trim_end_matches(')').to_string();
-            }
-        }
-    } else {
+    if let Some((source, path)) = parse_download_name(name) {
+        filename = source.to_string();
+        target_path = path.to_string();
+    } else if !name.contains("download ") {
         filename = name.to_string();
     }
 
@@ -277,11 +278,17 @@ pub async fn start_background_notifier(bot: Option<Bot>, ctx: Arc<BotContext>) {
     // A bounded retry queue coalesces each poll's completions into one scan.
     let mut attempts_left = 0;
     let mut pending_url = String::new();
+    let mut pending_paths = BTreeSet::new();
+    let mut active_refresh: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         interval.tick().await;
-        let (admin_id, webhook) = {
+        let (admin_id, webhook, post_download) = {
             let cfg = ctx.config.read().await;
-            (cfg.user.admin, cfg.smartstrm.clone())
+            (
+                cfg.user.admin,
+                cfg.smartstrm.clone(),
+                cfg.post_download.clone(),
+            )
         };
         if pending_url != webhook.webhook_url || !webhook.enabled {
             attempts_left = 0;
@@ -290,7 +297,40 @@ pub async fn start_background_notifier(bot: Option<Bot>, ctx: Arc<BotContext>) {
         match ctx.openlist.get_offline_download_done_task().await {
             Ok(done_tasks) => {
                 let new_dones = tracker.observe(&done_tasks);
-                if webhook.enabled
+                if let Some(post_download) = post_download {
+                    if webhook.enabled {
+                        pending_paths.extend(
+                            new_dones
+                                .iter()
+                                .filter(|task| task.error.as_deref().unwrap_or("").is_empty())
+                                .filter_map(|task| post_download.download_path(task))
+                                .map(str::to_owned),
+                        );
+                        if !pending_paths.is_empty()
+                            && active_refresh.as_ref().is_none_or(|job| job.is_finished())
+                        {
+                            let paths = std::mem::take(&mut pending_paths);
+                            let openlist = ctx.openlist.clone();
+                            let client = webhook_client.clone();
+                            let smartstrm = webhook.clone();
+                            active_refresh = Some(tokio::spawn(async move {
+                                if let Err(error) = super::post_download::refresh(
+                                    &openlist,
+                                    &client,
+                                    &smartstrm,
+                                    &post_download,
+                                    &paths,
+                                )
+                                .await
+                                {
+                                    error!("Post-download refresh stopped: {error}");
+                                }
+                            }));
+                        }
+                    } else {
+                        pending_paths.clear();
+                    }
+                } else if webhook.enabled
                     && new_dones
                         .iter()
                         .any(|task| task.error.as_deref().unwrap_or("").is_empty())

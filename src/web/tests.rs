@@ -100,6 +100,7 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
         axum::serve(listener, mock).await.unwrap();
     });
     let config = Config {
+        post_download: None,
         smartstrm: crate::config::SmartStrmConfig::default(),
         log_level: "INFO".into(),
         user: UserConfig::default(),

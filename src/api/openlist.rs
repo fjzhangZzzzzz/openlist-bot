@@ -494,6 +494,7 @@ mod tests {
         });
 
         let config = Config {
+            post_download: None,
             smartstrm: crate::config::SmartStrmConfig::default(),
             web: None,
             log_level: "INFO".into(),

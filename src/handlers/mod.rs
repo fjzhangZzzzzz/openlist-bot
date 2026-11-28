@@ -3,6 +3,7 @@ pub mod download;
 pub mod file_refresh;
 pub mod help;
 pub mod offline_download;
+pub mod post_download;
 pub mod search;
 pub mod storage_browse;
 pub mod ui;

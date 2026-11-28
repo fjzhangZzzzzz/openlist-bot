@@ -89,7 +89,17 @@ pub struct SmartStrmConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PostDownloadConfig {
+    pub path_prefix: String,
+    pub smartstrm_task_log: std::path::PathBuf,
+    pub emby_url: String,
+    pub emby_api_key_file: std::path::PathBuf,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_download: Option<PostDownloadConfig>,
     #[serde(default)]
     pub smartstrm: SmartStrmConfig,
     #[serde(default = "default_log_level")]
@@ -148,6 +158,9 @@ impl Config {
         };
         let config: Config = serde_yaml::from_str(&content)?;
         config.smartstrm.validate()?;
+        if let Some(post_download) = &config.post_download {
+            post_download.validate()?;
+        }
         Ok(config)
     }
 
@@ -196,6 +209,7 @@ mod tests {
 
     fn test_config() -> Config {
         Config {
+            post_download: None,
             smartstrm: SmartStrmConfig::default(),
             web: None,
             log_level: "INFO".into(),

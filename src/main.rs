@@ -324,6 +324,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("SmartStrm webhook accepted the configured task");
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("test-post-download-refresh") {
+        let post_download = config
+            .post_download
+            .as_ref()
+            .ok_or("post_download is not configured")?;
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .init();
+        let openlist = OpenListClient::new(&config, build_client(&config)?);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let paths = [post_download.path_prefix.clone()].into_iter().collect();
+        handlers::post_download::refresh(
+            &openlist,
+            &client,
+            &config.smartstrm,
+            post_download,
+            &paths,
+        )
+        .await?;
+        return Ok(());
+    }
     if let Some(web) = &config.web {
         web::validate_config(web)?;
     }

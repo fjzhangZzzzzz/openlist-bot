@@ -161,7 +161,26 @@ Web 工作台使用独立的文件、搜索和任务视图；目录支持面包�
 快捷命令仍可使用，命令结果会进入相应功能页。删除操作直接作用于网盘原文件，请核对确认窗口中的路径与文件名。
 
 
-## 下载完成后联动 SmartStrm
+## 下载后自动刷新 OpenList、SmartStrm 和 Emby
+
+配置 `post_download` 后，Bot 监听 OpenList 新增的成功离线下载。它先强制刷新下载目录，再运行 SmartStrm 任务，确认任务日志记录生成完成且目录读取无错误后，才向 Emby 提交媒体库扫描。相同目录合并刷新，扫描期间新完成的下载由下一批处理。启动时已有的历史任务不会触发。
+
+```yaml
+post_download:
+  path_prefix: "/media/downloads"
+  smartstrm_task_log: "/app/smartstrm-tasks/115.log"
+  emby_url: "http://emby:8096"
+  emby_api_key_file: "/run/secrets/emby_api_key"
+```
+
+- `path_prefix` 填 SmartStrm 对应的 OpenList 下载目录，包含其子目录。适用于直接保存到目标存储的离线下载。某些下载工具会另外创建异步转存任务，需要以转存完成为准。
+- OpenList 和 SmartStrm 复用现有凭据。Emby 在管理后台的「API 密钥」页面创建专用 Key，把值放进仅服务账号可读的文件。远程 Emby 地址使用 HTTPS。
+- 按 Compose 示例只读挂载 SmartStrm 任务日志目录和 Emby 密钥文件，重建 Bot 容器后生效。Webhook 成功响应只表示受理。Bot 等待任务日志最多 10 分钟。日志没有请求 ID，应避免从多个入口同时触发同名任务。
+- 串行刷新遇到错误时停止，具体错误见 Bot 容器日志。
+- 执行 `docker exec openlist-bot ./openlist-bot test-post-download-refresh` 可实际刷新目录、运行 SmartStrm 并提交 Emby 扫描。
+- 版本记录见 [version.md](./version.md)。
+
+## 仅联动 SmartStrm
 
 在 Web「下载与搜索设置」或 Telegram「下载设置」中配置以下两项，也可直接编辑 `config.yaml`：
 

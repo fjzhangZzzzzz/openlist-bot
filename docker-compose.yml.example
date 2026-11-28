@@ -27,6 +27,10 @@ services:
       # 挂载日志目录
       - ./logs:/app/logs
 
+      # 串行刷新可选：挂载 SmartStrm 任务日志目录和 Emby 密钥
+      # - /path/to/smartstrm/logs/tasks:/app/smartstrm-tasks:ro
+      # - ./emby_api_key:/run/secrets/emby_api_key:ro
+
     # 配置日志记录以防日志占满硬盘
     logging:
       driver: "json-file"
