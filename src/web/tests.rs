@@ -330,6 +330,25 @@ async fn trusted_oidc_identity_is_accepted_only_from_the_configured_proxy() {
     assert_eq!(trusted_body["username"], "user@example.test");
     assert_eq!(trusted_body["auth_method"], "pocket-id");
 
+    let trusted_browse = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/api/action")
+                .header("content-type", "application/json")
+                .header("x-openlist-web", "1")
+                .header("x-forwarded-email", "user@example.test")
+                .extension(ConnectInfo(
+                    "192.0.2.10:4180".parse::<SocketAddr>().unwrap(),
+                ))
+                .body(Body::from(r#"{"action":"browse","path":"/Movies"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trusted_browse.status(), StatusCode::FORBIDDEN);
+
     let spoofed = app
         .clone()
         .oneshot(
@@ -369,7 +388,7 @@ async fn resource_ui_rejects_admin_mutation_and_out_of_scope_actions() {
             StatusCode::FORBIDDEN
         );
     }
-    for action in ["storages", "file", "upload", "share", "settings"] {
+    for action in ["browse", "storages", "file", "upload", "share", "settings"] {
         assert_eq!(
             request(
                 &app,
@@ -384,30 +403,6 @@ async fn resource_ui_rejects_admin_mutation_and_out_of_scope_actions() {
         );
     }
     assert_eq!(writes.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        request(
-            &app,
-            "/api/action",
-            json!({"action":"browse","path":"/a/../b"}),
-            Some(&cookie),
-            true
-        )
-        .await
-        .status(),
-        StatusCode::BAD_REQUEST
-    );
-    let response = json_body(
-        request(
-            &app,
-            "/api/action",
-            json!({"action":"browse","path":"/broken"}),
-            Some(&cookie),
-            true,
-        )
-        .await,
-    )
-    .await;
-    assert!(!response.to_string().contains("mock-openlist-token"));
 }
 
 #[tokio::test]
@@ -477,11 +472,7 @@ async fn search_filters_sources_and_reads_return_structured_data() {
     .await;
     assert_eq!(response["items"].as_array().unwrap().len(), 2);
     assert!(!response.to_string().contains("应当被过滤"));
-    for (action, path, kind) in [
-        ("browse", "/Movies", "files"),
-        ("tasks", "/Movies", "tasks"),
-        ("tools", "/Movies", "tools"),
-    ] {
+    for (action, path, kind) in [("tasks", "/Movies", "tasks"), ("tools", "/Movies", "tools")] {
         let response = json_body(
             request(
                 &app,
@@ -507,15 +498,19 @@ async fn unsupported_mutations_stay_disabled_and_secure_cookies_are_configurable
     Arc::get_mut(&mut state).unwrap().config.cookie_secure = true;
     let app = routes(state);
     let cookie = sign_in(&app).await;
-    let response = request(
-        &app,
-        "/api/action",
-        json!({"action":"mkdir","path":"/资料","name":"new"}),
-        Some(&cookie),
-        true,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for action in [
+        "browse", "storages", "file", "remove", "mkdir", "refresh", "settings", "upload",
+    ] {
+        let response = request(
+            &app,
+            "/api/action",
+            json!({"action":action,"path":"/资料","name":"new"}),
+            Some(&cookie),
+            true,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
+    }
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     assert!(super::cookie(
         &WebConfig {

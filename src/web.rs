@@ -549,11 +549,11 @@ async fn action(
     state.authorize(&headers, peer.ip()).await?;
     if !matches!(
         input.action.as_str(),
-        "search" | "tools" | "download" | "tasks" | "browse"
+        "search" | "tools" | "download" | "tasks"
     ) {
         return Err(err(
             StatusCode::FORBIDDEN,
-            "仅开放资源搜索、离线提交、本应用任务查询和暂存区只读列表。",
+            "仅开放资源搜索、115 离线提交和任务状态查询。",
         ));
     }
     let _permit = state

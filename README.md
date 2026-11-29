@@ -1,39 +1,40 @@
 # OpenList Bot
 
-基于 [z-mio/Alist-bot](https://github.com/z-mio/Alist-bot) 二次开发的 Telegram 机器人，专为 OpenList 优化。采用 Rust 重写，具备极低内存占用和高性能异步处理能力。
+基于 [z-mio/Alist-bot](https://github.com/z-mio/Alist-bot) 二次开发的 OpenList 影视资源检索与下载前端。采用 Rust 编写，集成 PanSou 中文资源检索并提交离线下载。
 
 ## 项目亮点
 
-本项目在原有的 Alist 管理功能基础上，针对 OpenList 进行了深度适配，并打通了从"搜索"到"下载"的全链路流程：
+本 fork 面向个人影视库流程，提供从中文检索、人工挑选到提交 115 离线下载的轻量工作台：
 
 - **Rust 高性能**：内存占用从 Python 版本的 ~50MB 降至 **8MB 以下**，类型安全且无 GIL 限制。
-- **深度适配 OpenList**：完美支持 OpenList API 存储管理与文件操作。
-- **网盘搜索集成**：集成 PanSou，支持各大主流云盘搜索。
-- **离线下载自动化**：支持通过 Telegram 直接提交磁力/链接到 OpenList 离线下载。
-- **一键缓存刷新**：一键刷新 OpenList 文件缓存。
+- **OpenList 服务账号**：使用受限普通账号，不向浏览器发送 OpenList 凭据。
+- **网盘搜索集成**：集成 PanSou，支持中文影视资源检索。
+- **离线下载提交**：人工选定单条磁力链接后，由 115 Open 提交下载。
+- **结果核对**：查看本应用提交任务的状态；不以任务状态代替实际落盘检查。
 - **工程化优化**：采用 `tracing` 日志系统、`YAML` 配置管理，`tokio` 异步运行时与 `reqwest` 连接池。
 
 ## 功能命令
 
 | 命令 | 说明 |
 |:---:|:---|
-| `/search <关键词>` | 搜索网盘文件（支持类型筛选） |
-| `/browse` | 交互式浏览 OpenList 存储文件，支持删除、新建文件夹、上传文件 |
-| `/download` | 离线下载与设置（新建任务 / 查看状态 / 配置） |
-| `/refresh` | 刷新 OpenList 文件缓存 |
-| `/help` | 查看详细指令帮助 |
+| `/search <关键词>` | 检索影视资源并选择候选 |
+| `/download` | 将选中的单条磁力链接提交到 115 Open |
+| `/tasks` | 查询本应用提交任务的状态 |
+| `/help` | 查看支持的操作 |
 
 ## 部署方式
 
-### 网页聊天工作台
+### 家庭流媒体检索工作台
 
-项目内置中文网页聊天入口，支持手机和电脑，不加载外部字体、脚本或 CDN。
-可以与 Telegram 同时运行，也可以只启动网页（`user.bot_token: ""` 或省略 `user`）。
-所有网页用户使用配置的同一个管理员账号，拥有 OpenList 管理权限。
+项目内置中文网页入口，支持手机和电脑，不加载外部字体、脚本或 CDN。生产服务关闭 Telegram Bot，只启用 Web 工作台。
 
-支持网盘搜索、存储浏览、文件直链、新建文件夹、删除、上传（每个文件最多 16 MB，拒绝同名覆盖）、离线下载、任务状态、缓存刷新和下载/搜索源设置。
-普通文字作为搜索词，也可使用 `/search`、`/browse [路径]`、`/download`、`/tasks`、`/refresh [路径]`、`/settings`、`/help`。
-这是针对 OpenList 的命令式聊天界面，不需要大模型 API。
+### 家庭流媒体下载专用构建
+
+本 fork 的 `0.3.5` 构建用于家庭影视资源检索。网页服务端只接受资源搜索、115 Open 工具查询、离线下载提交和本应用任务状态查询；直接调用 API 请求浏览存储、文件信息、删除、新建目录、刷新、修改设置或上传均返回拒绝。前端不显示文件管理入口。下载路径仅限 OpenList 用户 base path 下的 `/Movies` 与 `/TV`，每次只提交一个磁力链接。生产配置关闭 Telegram Bot，不启用 SmartStrm、Emby 或下载后自动移动流程。
+
+只保留资源搜索、115 Open 工具查询、单条磁力下载提交和本应用任务状态查询。服务端拒绝存储浏览、文件信息、文件管理、缓存刷新、配置修改及上传操作；直接调用 API 也受同一限制。下载路径只允许服务账号 base path 下的 `/Movies` 和 `/TV`。OpenList 账号不能访问管理设置或 base path 以外的数据。
+
+网页支持 `/search`、`/download`、`/tasks` 和 `/help`；普通文字直接作为搜索词。不触发 SmartStrm、Jellyfin 扫描或下载后自动整理。
 
 1. 编译：`cargo build --release`。
 2. 生成登录密码哈希：`./target/release/openlist-bot hash-password`，按提示输入至少 12 字符的密码。
