@@ -3,8 +3,7 @@
 use crate::{config::WebConfig, BotContext};
 use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
-    body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -68,6 +67,19 @@ pub fn validate_config(
         }
     }
     config.bind.parse::<SocketAddr>()?;
+    if config
+        .trusted_proxy_ip
+        .is_some_and(|ip| ip.is_unspecified() || ip.is_loopback() || ip.is_multicast())
+    {
+        return Err("web.trusted_proxy_ip must be a specific non-loopback address".into());
+    }
+    if config
+        .task_ids_file
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        return Err("web.task_ids_file must be an absolute path".into());
+    }
     Ok(())
 }
 
@@ -100,10 +112,11 @@ struct WebState {
     ctx: Arc<BotContext>,
     config: WebConfig,
     sessions: Mutex<HashMap<String, Session>>,
+    task_ids: Mutex<Vec<String>>,
+    task_ids_file: Option<std::path::PathBuf>,
     attempts: Mutex<HashMap<IpAddr, Attempt>>,
     hashing: Arc<Semaphore>,
     operations: Semaphore,
-    upload_lock: Mutex<()>,
 }
 
 fn routes(state: Arc<WebState>) -> Router {
@@ -132,10 +145,6 @@ fn routes(state: Arc<WebState>) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/action", post(action))
         .layer(DefaultBodyLimit::max(32 * 1024))
-        .route(
-            "/api/upload",
-            post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
-        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             authenticate_request,
@@ -152,7 +161,14 @@ async fn authenticate_request(
 ) -> Response {
     let path = request.uri().path();
     if path.starts_with("/api/") && path != "/api/login" && path != "/api/logout" {
-        if let Err(error) = state.authorize(request.headers()).await {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip());
+        let Some(peer) = peer else {
+            return err(StatusCode::FORBIDDEN, "无法确认连接来源").into_response();
+        };
+        if let Err(error) = state.authorize(request.headers(), peer).await {
             return error.into_response();
         }
     }
@@ -173,16 +189,39 @@ pub async fn start(
         None => return Ok(None),
     };
     validate_config(&config)?;
+    let task_ids = if let Some(path) = &config.task_ids_file {
+        match tokio::fs::read_to_string(path).await {
+            Ok(contents) => {
+                let mut ids = contents
+                    .lines()
+                    .filter(|id| {
+                        !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+                    })
+                    .rev()
+                    .take(100)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                ids.reverse();
+                ids
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        Vec::new()
+    };
+    let task_ids_file = config.task_ids_file.clone();
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     tracing::info!("Web chat listening on {}", listener.local_addr()?);
     let state = Arc::new(WebState {
         ctx,
         config,
         sessions: Mutex::new(HashMap::new()),
+        task_ids: Mutex::new(task_ids),
+        task_ids_file,
         attempts: Mutex::new(HashMap::new()),
         hashing: Arc::new(Semaphore::new(2)),
         operations: Semaphore::new(16),
-        upload_lock: Mutex::new(()),
     });
     Ok(Some(tokio::spawn(async move {
         axum::serve(
@@ -235,8 +274,26 @@ fn cookie(config: &WebConfig, value: &str, age: u64) -> HeaderValue {
 }
 
 impl WebState {
-    async fn authorize(&self, headers: &HeaderMap) -> Result<()> {
+    fn trusted_proxy_identity(&self, headers: &HeaderMap, peer: IpAddr) -> Option<String> {
+        if self.config.trusted_proxy_ip != Some(peer) {
+            return None;
+        }
+        let email = headers.get("x-forwarded-email")?.to_str().ok()?.trim();
+        if email.is_empty()
+            || email.len() > 254
+            || !email.contains('@')
+            || email.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(email.to_owned())
+    }
+
+    async fn authorize(&self, headers: &HeaderMap, peer: IpAddr) -> Result<Option<String>> {
         check_header(headers)?;
+        if let Some(identity) = self.trusted_proxy_identity(headers, peer) {
+            return Ok(Some(identity));
+        }
         let mut sessions = self.sessions.lock().await;
         sessions.retain(|_, s| s.expires > Instant::now());
         if !token(headers)
@@ -248,7 +305,7 @@ impl WebState {
                 "请先登录，或重新登录已过期的会话",
             ));
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn throttle(&self, ip: IpAddr) -> Result<()> {
@@ -309,6 +366,35 @@ impl WebState {
         }
         Ok(())
     }
+
+    async fn remember_task_id(&self, task_id: String) -> bool {
+        let mut task_ids = self.task_ids.lock().await;
+        if task_ids.len() >= 100 {
+            task_ids.remove(0);
+        }
+        task_ids.push(task_id);
+        let Some(path) = &self.task_ids_file else {
+            return true;
+        };
+        let mut contents = task_ids.join("\n");
+        contents.push('\n');
+        let temporary = path.with_extension("tmp");
+        if tokio::fs::write(&temporary, contents).await.is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+                .await
+                .is_err()
+            {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return false;
+            }
+        }
+        tokio::fs::rename(&temporary, path).await.is_ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -324,6 +410,12 @@ async fn login(
     Json(input): Json<Credentials>,
 ) -> Result<Response> {
     check_header(&headers)?;
+    if state.trusted_proxy_identity(&headers, peer.ip()).is_some() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "此入口使用 Pocket ID 登录，请使用右上角的身份退出入口。",
+        ));
+    }
     state.throttle(peer.ip()).await?;
     let correct = if let Some(password) = &state.config.password {
         use subtle::ConstantTimeEq;
@@ -367,11 +459,15 @@ async fn login(
     Ok(response)
 }
 
-async fn session(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Result<Json<Value>> {
-    state.authorize(&headers).await?;
+async fn session(
+    State(state): State<Arc<WebState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let proxy_user = state.authorize(&headers, peer.ip()).await?;
     let config = state.ctx.config.read().await;
     Ok(Json(
-        json!({"username": state.config.username, "secondary_required": state.config.secondary_password_hash.is_some(), "download_path": config.openlist.download_path, "download_tool": config.openlist.download_tool, "allowed_sources": config.search.allowed_sources, "pansou_enabled": config.pansou.is_some(), "upload_limit": UPLOAD_LIMIT, "smartstrm": config.smartstrm}),
+        json!({"username": proxy_user.as_deref().unwrap_or(&state.config.username), "auth_method": if proxy_user.is_some() { "pocket-id" } else { "password" }, "secondary_required": state.config.secondary_password_hash.is_some(), "download_path": config.openlist.download_path, "download_tool": config.openlist.download_tool, "allowed_sources": config.search.allowed_sources, "pansou_enabled": config.pansou.is_some(), "smartstrm": config.smartstrm}),
     ))
 }
 
@@ -418,6 +514,22 @@ fn valid_path(path: &str) -> Result<()> {
     }
     Ok(())
 }
+
+fn valid_inbox_browse_path(path: &str) -> Result<()> {
+    valid_path(path)?;
+    if path == "/Movies"
+        || path.starts_with("/Movies/")
+        || path == "/TV"
+        || path.starts_with("/TV/")
+    {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "仅允许读取 /Movies 和 /TV 暂存目录。",
+        ))
+    }
+}
 fn valid_name(name: &str) -> Result<()> {
     if name.len() > 255
         || !crate::utils::is_valid_path_component(name)
@@ -427,14 +539,22 @@ fn valid_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
-
 async fn action(
     State(state): State<Arc<WebState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(input): Json<Action>,
 ) -> Result<Json<Value>> {
-    state.authorize(&headers).await?;
+    state.authorize(&headers, peer.ip()).await?;
+    if !matches!(
+        input.action.as_str(),
+        "search" | "tools" | "download" | "tasks" | "browse"
+    ) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "仅开放资源搜索、离线提交、本应用任务查询和暂存区只读列表。",
+        ));
+    }
     let _permit = state
         .operations
         .try_acquire()
@@ -451,7 +571,7 @@ async fn action(
             json!({"kind": "storages", "items": client.storage_list().await.map_err(upstream)?})
         }
         "browse" => {
-            valid_path(&input.path)?;
+            valid_inbox_browse_path(&input.path)?;
             json!({"kind": "files", "path": input.path, "items": client.fs_list(&input.path).await.map_err(upstream)?})
         }
         "file" => {
@@ -501,32 +621,63 @@ async fn action(
             json!({"kind": "search", "items": items, "warnings": warnings})
         }
         "tasks" => {
-            let (undone, done) = tokio::try_join!(
-                client.get_offline_download_undone_task(),
-                client.get_offline_download_done_task()
-            )
-            .map_err(upstream)?;
+            let task_ids = state.task_ids.lock().await.clone();
+            let mut undone = Vec::new();
+            let mut done = Vec::new();
+            for task_id in task_ids {
+                let mut task = client
+                    .get_offline_download_task_info(&task_id)
+                    .await
+                    .map_err(|error| {
+                        tracing::error!("web own-task detail lookup failed: {error}");
+                        upstream(error)
+                    })?;
+                match task.state {
+                    Some(2) => done.push(task),
+                    Some(0 | 1) => undone.push(task),
+                    _ => {
+                        task.error =
+                            Some("任务结果未确认。先在目标暂存目录核对文件，不要重复提交。".into());
+                        done.push(task);
+                    }
+                }
+            }
             json!({"kind": "tasks", "undone": undone, "done": done})
         }
         "tools" => {
-            json!({"kind": "tools", "items": client.get_offline_download_tools().await.map_err(upstream)?})
+            // 115 Open is registered by the target storage driver and is not
+            // returned by OpenList's generic HTTP/aria2 offline-tool list.
+            json!({"kind": "tools", "items": ["115 Open"]})
         }
         "download" => {
-            valid_path(&input.path)?;
-            if input.urls.is_empty() || input.urls.len() > 20 || input.tool.trim().is_empty() {
-                return Err(bad("请选择下载工具、目录，并输入 1–20 个链接"));
+            if input.path != "/Movies" && input.path != "/TV" {
+                return Err(bad("仅允许提交到 /Movies 或 /TV 暂存目录"));
+            }
+            if input.urls.len() != 1 || input.tool != "115 Open" {
+                return Err(bad("每次只允许选择一个链接，并使用 115 Open"));
             }
             for link in &input.urls {
                 let url = url::Url::parse(link).map_err(|_| bad("下载链接格式无效"))?;
-                if !matches!(url.scheme(), "http" | "https" | "magnet" | "ed2k") {
-                    return Err(bad("仅支持 HTTP、HTTPS、magnet 和 ed2k 链接"));
+                if url.scheme() != "magnet" {
+                    return Err(bad("只提交磁力链接；115 分享请使用 115 官方转存。"));
                 }
             }
-            client
+            let task_id = client
                 .add_offline_download(input.urls, &input.tool, &input.path)
                 .await
                 .map_err(upstream)?;
-            json!({"kind": "message", "text": "下载任务已提交，可在任务列表查看进度。"})
+            if let Some(task_id) = task_id {
+                if state.remember_task_id(task_id).await {
+                    json!({"kind": "message", "state": "submitted", "text": "OpenList 已接收提交请求。该状态不代表文件已落盘；稍后在任务页核对。若状态异常，先核对暂存目录，不要重复提交。"})
+                } else {
+                    tracing::error!(
+                        "OpenList task history could not be persisted after submission"
+                    );
+                    json!({"kind": "message", "state": "submitted_untracked", "text": "OpenList 已接收提交，但本机任务记录保存失败。不要重复提交；请直接核对暂存目录。"})
+                }
+            } else {
+                json!({"kind": "message", "state": "unknown", "text": "OpenList 返回重复或不明确结果。不要再次提交；先在目标暂存目录核对文件。"})
+            }
         }
         "refresh" => {
             valid_path(&input.path)?;
@@ -594,57 +745,4 @@ async fn action(
         _ => return Err(bad("不支持的操作")),
     };
     Ok(Json(result))
-}
-
-#[derive(Deserialize)]
-struct UploadQuery {
-    path: String,
-    name: String,
-}
-async fn upload(
-    State(state): State<Arc<WebState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(input): Query<UploadQuery>,
-    body: Bytes,
-) -> Result<Json<Value>> {
-    state.authorize(&headers).await?;
-    let _permit = state
-        .operations
-        .try_acquire()
-        .map_err(|_| err(StatusCode::TOO_MANY_REQUESTS, "操作过多，请稍后重试"))?;
-    valid_path(&input.path)?;
-    valid_name(&input.name)?;
-    // Base64 transports Unicode passwords safely in HTTP headers; never in a URL.
-    let password = headers
-        .get("x-secondary-password")
-        .map(|v| {
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(v.as_bytes())
-                .map_err(|_| bad("二级密码编码无效"))?;
-            String::from_utf8(bytes).map_err(|_| bad("二级密码编码无效"))
-        })
-        .transpose()?;
-    state.secondary(peer.ip(), password).await?;
-    // Serialize the existence check and write within this server. Refresh the
-    // directory so a previous upload cannot be hidden by OpenList's list cache.
-    let _upload = state.upload_lock.lock().await;
-    state.authorize(&headers).await?;
-    let existing = state
-        .ctx
-        .openlist
-        .fs_list_refresh(&input.path)
-        .await
-        .map_err(upstream)?;
-    if existing.iter().any(|f| f.name == input.name) {
-        return Err(err(StatusCode::CONFLICT, "目标文件已存在，请重命名后上传"));
-    }
-    state
-        .ctx
-        .openlist
-        .fs_put_bytes(body.to_vec(), &input.path, &input.name)
-        .await
-        .map_err(upstream)?;
-    Ok(Json(json!({"kind": "message", "text": "文件已上传。"})))
 }

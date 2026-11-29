@@ -1,6 +1,12 @@
 use crate::config::Config;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -70,7 +76,10 @@ impl TaskInfo {
 pub struct OpenListClient {
     client: reqwest::Client,
     host: String,
-    token: String,
+    token: Arc<RwLock<String>>,
+    credentials: Option<(String, String)>,
+    last_token_at: Arc<Mutex<Option<Instant>>>,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl OpenListClient {
@@ -78,13 +87,23 @@ impl OpenListClient {
         Self {
             client,
             host: config.openlist.openlist_host.clone(),
-            token: config.openlist.openlist_token.clone(),
+            token: Arc::new(RwLock::new(config.openlist.openlist_token.clone())),
+            credentials: (!config.openlist.openlist_username.is_empty()
+                || !config.openlist.openlist_password.is_empty())
+            .then(|| {
+                (
+                    config.openlist.openlist_username.clone(),
+                    config.openlist.openlist_password.clone(),
+                )
+            }),
+            last_token_at: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    fn headers(&self) -> HeaderMap {
+    fn headers(&self, token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        match HeaderValue::from_str(&self.token) {
+        match HeaderValue::from_str(token) {
             Ok(val) => {
                 headers.insert(AUTHORIZATION, val);
             }
@@ -97,10 +116,80 @@ impl OpenListClient {
         headers
     }
 
+    async fn authorization_headers(
+        &self,
+    ) -> Result<HeaderMap, Box<dyn std::error::Error + Send + Sync>> {
+        if self.credentials.is_some() {
+            let due = self
+                .last_token_at
+                .lock()
+                .await
+                .is_none_or(|issued| issued.elapsed() >= Duration::from_secs(24 * 60 * 60));
+            if due {
+                let _guard = self.refresh_lock.lock().await;
+                let due = self
+                    .last_token_at
+                    .lock()
+                    .await
+                    .is_none_or(|issued| issued.elapsed() >= Duration::from_secs(24 * 60 * 60));
+                if due {
+                    self.authenticate_user().await?;
+                }
+            }
+        }
+        let token = self.token.read().await.clone();
+        Ok(self.headers(&token))
+    }
+
+    async fn authenticate_user(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some((username, password)) = &self.credentials else {
+            return Err("OpenList service-account credentials are not configured".into());
+        };
+        if username.is_empty() || password.is_empty() {
+            return Err("Configure both OpenList username and password".into());
+        }
+        let password_hash = format!(
+            "{:x}",
+            Sha256::digest(format!("{password}-https://github.com/alist-org/alist").as_bytes())
+        );
+        let response = self
+            .client
+            .post(format!(
+                "{}/api/auth/login/hash",
+                self.host.trim_end_matches('/')
+            ))
+            .json(&serde_json::json!({"username":username,"password":password_hash}))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err("OpenList service-account authentication failed".into());
+        }
+        let response: OpenListAPIResponse<serde_json::Value> = response.json().await?;
+        let token = response
+            .data
+            .and_then(|data| {
+                data.get("token")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|token| !token.is_empty())
+            .ok_or("OpenList service-account authentication returned no token")?;
+        if response.code != 200 {
+            return Err("OpenList service-account authentication was rejected".into());
+        }
+        *self.token.write().await = token;
+        *self.last_token_at.lock().await = Some(Instant::now());
+        Ok(())
+    }
+
     pub async fn login(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // This admin endpoint both verifies connectivity and proves that the
-        // configured token is accepted. Public endpoints cannot authenticate.
-        self.storage_list().await.map(|_| ())
+        if self.credentials.is_none() && self.token.read().await.is_empty() {
+            return Err("Configure an OpenList user account or token".into());
+        }
+        if self.credentials.is_some() {
+            self.authenticate_user().await?;
+        }
+        self.fs_list("/").await.map(|_| ())
     }
 
     /// List a directory without forcing OpenList to re-index the backend.
@@ -146,7 +235,7 @@ impl OpenListClient {
         let res = self
             .client
             .post(&url)
-            .headers(self.headers())
+            .headers(self.authorization_headers().await?)
             .json(&body)
             .send()
             .await?;
@@ -199,7 +288,7 @@ impl OpenListClient {
         let res = self
             .client
             .post(&url)
-            .headers(self.headers())
+            .headers(self.authorization_headers().await?)
             .json(&body)
             .send()
             .await?;
@@ -223,7 +312,12 @@ impl OpenListClient {
     ) -> Result<Vec<StorageInfo>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{}/api/admin/storage/list", self.host.trim_end_matches('/'));
 
-        let res = self.client.get(&url).headers(self.headers()).send().await?;
+        let res = self
+            .client
+            .get(&url)
+            .headers(self.authorization_headers().await?)
+            .send()
+            .await?;
 
         let status = res.status();
         let text = res.text().await?;
@@ -259,7 +353,12 @@ impl OpenListClient {
             self.host.trim_end_matches('/')
         );
 
-        let res = self.client.get(&url).headers(self.headers()).send().await?;
+        let res = self
+            .client
+            .get(&url)
+            .headers(self.authorization_headers().await?)
+            .send()
+            .await?;
 
         let status = res.status();
         let text = res.text().await?;
@@ -284,7 +383,7 @@ impl OpenListClient {
         urls: Vec<String>,
         tool: &str,
         path: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!(
             "{}/api/fs/add_offline_download",
             self.host.trim_end_matches('/')
@@ -299,23 +398,85 @@ impl OpenListClient {
         let res = self
             .client
             .post(&url)
-            .headers(self.headers())
+            .headers(self.authorization_headers().await?)
             .json(&body)
             .send()
-            .await?;
+            .await;
+        let res = match res {
+            Ok(res) => res,
+            Err(_) => return Ok(None),
+        };
 
         let status = res.status();
-        let text = res.text().await?;
+        let text = match res.text().await {
+            Ok(text) => text,
+            Err(_) => return Ok(None),
+        };
         if !status.is_success() {
-            return Err(format!("add_offline_download failed: {}, body: {}", status, text).into());
+            return Ok(None);
         }
 
-        let resp: OpenListAPIResponse<serde_json::Value> = serde_json::from_str(&text)?;
+        let resp: OpenListAPIResponse<serde_json::Value> = match serde_json::from_str(&text) {
+            Ok(resp) => resp,
+            Err(_) => return Ok(None),
+        };
         if resp.code != 200 {
-            return Err(format!("add_offline_download API error: {}", resp.message).into());
+            return Ok(None);
         }
 
-        Ok(())
+        let task_id = resp
+            .data
+            .as_ref()
+            .and_then(|data| data.get("tasks"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|tasks| tasks.first())
+            .and_then(|task| task.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        Ok(task_id)
+    }
+
+    pub async fn get_offline_download_task_info(
+        &self,
+        task_id: &str,
+    ) -> Result<TaskInfo, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!(
+            "{}/api/task/offline_download/info",
+            self.host.trim_end_matches('/')
+        );
+        let response = self
+            .client
+            .post(url)
+            .query(&[("tid", task_id)])
+            .headers(self.authorization_headers().await?)
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            return Err(format!("task info HTTP {}", status).into());
+        }
+        let response: OpenListAPIResponse<serde_json::Value> = serde_json::from_str(&text)?;
+        if response.code != 200 {
+            return Err(format!("task info API error {}", response.code).into());
+        }
+        let data = response.data.unwrap_or_default();
+        let task = data
+            .get("tasks")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|tasks| tasks.first())
+            .cloned()
+            .or_else(|| data.as_array().and_then(|tasks| tasks.first()).cloned())
+            .or_else(|| {
+                (data.get("id").and_then(serde_json::Value::as_str) == Some(task_id))
+                    .then(|| data.clone())
+            })
+            .ok_or("OpenList did not return this task")?;
+        let task: TaskInfo = serde_json::from_value(task)?;
+        if task.id != task_id {
+            return Err("OpenList returned a different task".into());
+        }
+        Ok(task)
     }
 
     pub async fn get_offline_download_undone_task(
@@ -326,7 +487,12 @@ impl OpenListClient {
             self.host.trim_end_matches('/')
         );
 
-        let res = self.client.get(&url).headers(self.headers()).send().await?;
+        let res = self
+            .client
+            .get(&url)
+            .headers(self.authorization_headers().await?)
+            .send()
+            .await?;
 
         let status = res.status();
         let text = res.text().await?;
@@ -358,7 +524,12 @@ impl OpenListClient {
             self.host.trim_end_matches('/')
         );
 
-        let res = self.client.get(&url).headers(self.headers()).send().await?;
+        let res = self
+            .client
+            .get(&url)
+            .headers(self.authorization_headers().await?)
+            .send()
+            .await?;
 
         let status = res.status();
         let text = res.text().await?;
@@ -394,7 +565,7 @@ impl OpenListClient {
         let res = self
             .client
             .post(&url)
-            .headers(self.headers())
+            .headers(self.authorization_headers().await?)
             .json(&body)
             .send()
             .await?;
@@ -457,7 +628,7 @@ impl OpenListClient {
         let response = self
             .client
             .post(url)
-            .headers(self.headers())
+            .headers(self.authorization_headers().await?)
             .json(&body)
             .send()
             .await?;
@@ -494,7 +665,7 @@ impl OpenListClient {
         )
         .to_string();
 
-        let mut headers = self.headers();
+        let mut headers = self.authorization_headers().await?;
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
@@ -541,7 +712,7 @@ mod tests {
             let mut request = vec![0; 4096];
             let bytes_read = socket.read(&mut request).await.unwrap();
             let request = String::from_utf8_lossy(&request[..bytes_read]);
-            assert!(request.starts_with("GET /api/admin/storage/list "));
+            assert!(request.starts_with("POST /api/fs/list "));
             assert!(request
                 .to_ascii_lowercase()
                 .contains("authorization: token"));
@@ -566,6 +737,8 @@ mod tests {
             },
             openlist: OpenListConfig {
                 openlist_host: format!("http://{}", address),
+                openlist_username: String::new(),
+                openlist_password: String::new(),
                 openlist_token: "token".into(),
                 download_path: "/".into(),
                 download_tool: "tool".into(),
@@ -586,9 +759,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_accepts_authenticated_admin_response() {
+    async fn login_accepts_scoped_user_file_list_response() {
         let client =
             client_with_response(r#"{"code":200,"message":"success","data":{"content":[]}}"#).await;
         client.login().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_account_authenticates_as_a_user_and_uses_the_returned_jwt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (expected_path, response_body) in [
+                (
+                    "POST /api/auth/login/hash ",
+                    r#"{"code":200,"message":"success","data":{"token":"user-jwt"}}"#,
+                ),
+                (
+                    "POST /api/fs/list ",
+                    r#"{"code":200,"message":"success","data":{"content":[]}}"#,
+                ),
+                (
+                    "POST /api/auth/login/hash ",
+                    r#"{"code":200,"message":"success","data":{"token":"user-jwt"}}"#,
+                ),
+                (
+                    "POST /api/fs/list ",
+                    r#"{"code":200,"message":"success","data":{"content":[]}}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some(header_end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let content_length = text[..header_end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with(expected_path));
+                if expected_path.contains("login/hash") {
+                    assert!(request.contains("\"username\":\"media-search\""));
+                    assert!(!request.contains("one-time-password"));
+                } else {
+                    assert!(request
+                        .to_ascii_lowercase()
+                        .contains("authorization: user-jwt"));
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let config = Config {
+            post_download: None,
+            smartstrm: crate::config::SmartStrmConfig::default(),
+            web: None,
+            log_level: "INFO".into(),
+            user: UserConfig::default(),
+            openlist: OpenListConfig {
+                openlist_host: format!("http://{}", address),
+                openlist_username: "media-search".into(),
+                openlist_password: "one-time-password".into(),
+                openlist_token: String::new(),
+                download_path: "/Movies".into(),
+                download_tool: "115 Open".into(),
+            },
+            pansou: None,
+            proxy: None,
+            search: SearchConfig::default(),
+        };
+        let client = OpenListClient::new(&config, reqwest::Client::new());
+        client.login().await.unwrap();
+        assert_eq!(*client.token.read().await, "user-jwt");
+        assert!(client.last_token_at.lock().await.is_some());
+        *client.last_token_at.lock().await =
+            Some(Instant::now() - Duration::from_secs(25 * 60 * 60));
+        client.fs_list("/").await.unwrap();
+        assert!(client.last_token_at.lock().await.unwrap().elapsed() < Duration::from_secs(5));
     }
 }

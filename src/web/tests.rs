@@ -38,6 +38,8 @@ fn web_config() -> WebConfig {
         secondary_password_hash: Some(hashes.1.clone()),
         bind: "127.0.0.1:0".into(),
         cookie_secure: false,
+        trusted_proxy_ip: None,
+        task_ids_file: None,
     }
 }
 
@@ -107,6 +109,8 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
         web: Some(web_config()),
         openlist: OpenListConfig {
             openlist_host: host.clone(),
+            openlist_username: String::new(),
+            openlist_password: String::new(),
             openlist_token: "mock-openlist-token".into(),
             download_path: "/资料".into(),
             download_tool: "qbittorrent".into(),
@@ -140,10 +144,11 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
             ctx,
             config: web_config(),
             sessions: Mutex::new(HashMap::new()),
+            task_ids: Mutex::new(Vec::new()),
+            task_ids_file: None,
             attempts: Mutex::new(HashMap::new()),
             hashing: Arc::new(Semaphore::new(2)),
             operations: Semaphore::new(16),
-            upload_lock: Mutex::new(()),
         }),
         writes,
     )
@@ -297,7 +302,56 @@ async fn authentication_csrf_expiry_logout_and_rate_limit() {
 }
 
 #[tokio::test]
-async fn protected_mutations_paths_upload_conflicts_and_upstream_errors() {
+async fn trusted_oidc_identity_is_accepted_only_from_the_configured_proxy() {
+    let (mut state, _) = fixture().await;
+    Arc::get_mut(&mut state).unwrap().config.trusted_proxy_ip =
+        Some("192.0.2.10".parse().unwrap());
+    let app = routes(state);
+
+    let trusted = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/api/session")
+                .header("content-type", "application/json")
+                .header("x-openlist-web", "1")
+                .header("x-forwarded-email", "user@example.test")
+                .extension(ConnectInfo(
+                    "192.0.2.10:4180".parse::<SocketAddr>().unwrap(),
+                ))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trusted.status(), StatusCode::OK);
+    let trusted_body = json_body(trusted).await;
+    assert_eq!(trusted_body["username"], "user@example.test");
+    assert_eq!(trusted_body["auth_method"], "pocket-id");
+
+    let spoofed = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/api/session")
+                .header("content-type", "application/json")
+                .header("x-openlist-web", "1")
+                .header("x-forwarded-email", "user@example.test")
+                .extension(ConnectInfo(
+                    "192.0.2.50:49152".parse::<SocketAddr>().unwrap(),
+                ))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoofed.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn resource_ui_rejects_admin_mutation_and_out_of_scope_actions() {
     let (state, writes) = fixture().await;
     let app = routes(state.clone());
     let cookie = sign_in(&app).await;
@@ -315,32 +369,21 @@ async fn protected_mutations_paths_upload_conflicts_and_upstream_errors() {
             StatusCode::FORBIDDEN
         );
     }
-    assert_eq!(
-        request(
-            &app,
-            "/api/action",
-            json!({"action":"remove","path":"/资料","name":"file","secondary_password":"wrong"}),
-            Some(&cookie),
-            true
-        )
-        .await
-        .status(),
-        StatusCode::FORBIDDEN
-    );
+    for action in ["storages", "file", "upload", "share", "settings"] {
+        assert_eq!(
+            request(
+                &app,
+                "/api/action",
+                json!({"action":action,"path":"/资料","name":"file"}),
+                Some(&cookie),
+                true
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     assert_eq!(writes.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        request(
-            &app,
-            "/api/action",
-            json!({"action":"remove","path":"/资料","name":"file","secondary_password":SECONDARY}),
-            Some(&cookie),
-            true
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert_eq!(
         request(
             &app,
@@ -365,41 +408,6 @@ async fn protected_mutations_paths_upload_conflicts_and_upstream_errors() {
     )
     .await;
     assert!(!response.to_string().contains("mock-openlist-token"));
-    use base64::Engine;
-    for (path, name, expected) in [
-        ("/资料", "项目说明.pdf", StatusCode::CONFLICT),
-        ("/empty", "new.txt", StatusCode::OK),
-    ] {
-        let url = format!(
-            "/api/upload?{}",
-            url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("path", path)
-                .append_pair("name", name)
-                .finish()
-        );
-        let response = app
-            .clone()
-            .oneshot(
-                HttpRequest::builder()
-                    .method("POST")
-                    .uri(url)
-                    .header("cookie", &cookie)
-                    .header("x-openlist-web", "1")
-                    .header(
-                        "x-secondary-password",
-                        base64::engine::general_purpose::STANDARD.encode(SECONDARY),
-                    )
-                    .extension(ConnectInfo(
-                        "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
-                    ))
-                    .body(Body::from("test bytes"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected);
-    }
-    assert_eq!(writes.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -425,10 +433,29 @@ async fn assets_have_security_headers_and_upload_auth_precedes_body() {
             .contains("frame-ancestors 'none'"));
     }
     assert_eq!(
+        request(&app, "/api/action", json!({"action":"tasks"}), None, true)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
         request(&app, "/api/upload?path=/&name=a", json!({}), None, true)
             .await
             .status(),
         StatusCode::UNAUTHORIZED
+    );
+    let cookie = sign_in(&app).await;
+    assert_eq!(
+        request(
+            &app,
+            "/api/upload?path=/&name=a",
+            json!({}),
+            Some(&cookie),
+            true
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
     );
 }
 
@@ -450,18 +477,16 @@ async fn search_filters_sources_and_reads_return_structured_data() {
     .await;
     assert_eq!(response["items"].as_array().unwrap().len(), 2);
     assert!(!response.to_string().contains("应当被过滤"));
-    for (action, kind) in [
-        ("storages", "storages"),
-        ("browse", "files"),
-        ("file", "file"),
-        ("tasks", "tasks"),
-        ("tools", "tools"),
+    for (action, path, kind) in [
+        ("browse", "/Movies", "files"),
+        ("tasks", "/Movies", "tasks"),
+        ("tools", "/Movies", "tools"),
     ] {
         let response = json_body(
             request(
                 &app,
                 "/api/action",
-                json!({"action":action,"path":"/资料"}),
+                json!({"action":action,"path":path}),
                 Some(&cookie),
                 true,
             )
@@ -473,7 +498,7 @@ async fn search_filters_sources_and_reads_return_structured_data() {
 }
 
 #[tokio::test]
-async fn secondary_can_be_disabled_and_secure_cookies_are_configurable() {
+async fn unsupported_mutations_stay_disabled_and_secure_cookies_are_configurable() {
     let (mut state, writes) = fixture().await;
     Arc::get_mut(&mut state)
         .unwrap()
@@ -490,8 +515,8 @@ async fn secondary_can_be_disabled_and_secure_cookies_are_configurable() {
         true,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
     assert!(super::cookie(
         &WebConfig {
             cookie_secure: true,
@@ -558,37 +583,20 @@ async fn plaintext_login_accepts_only_correct_credentials() {
 }
 
 #[tokio::test]
-async fn concurrent_same_name_uploads_write_once_even_with_stale_list_cache() {
+async fn upload_endpoint_is_not_exposed() {
     let (state, writes) = fixture().await;
     let app = routes(state);
     let cookie = sign_in(&app).await;
-    let upload = || {
-        use base64::Engine;
-        app.clone().oneshot(
-            HttpRequest::builder()
-                .method("POST")
-                .uri("/api/upload?path=/concurrent&name=same.txt")
-                .header("cookie", &cookie)
-                .header("x-openlist-web", "1")
-                .header(
-                    "x-secondary-password",
-                    base64::engine::general_purpose::STANDARD.encode(SECONDARY),
-                )
-                .extension(ConnectInfo(
-                    "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
-                ))
-                .body(Body::from("test"))
-                .unwrap(),
-        )
-    };
-    let (first, second) = tokio::join!(upload(), upload());
-    let mut statuses = [
-        first.unwrap().status().as_u16(),
-        second.unwrap().status().as_u16(),
-    ];
-    statuses.sort();
-    assert_eq!(statuses, [200, 409]);
-    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    let response = request(
+        &app,
+        "/api/upload?path=/concurrent&name=same.txt",
+        json!({}),
+        Some(&cookie),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
 }
 
 /// Local UI fixture, never connects to a real OpenList or Telegram account.
@@ -612,7 +620,7 @@ async fn browser_fixture() {
 }
 
 #[tokio::test]
-async fn settings_expose_webhook_and_reject_invalid_target_before_saving() {
+async fn settings_api_is_not_exposed() {
     let (state, _) = fixture().await;
     let app = routes(state);
     let cookie = sign_in(&app).await;
@@ -632,5 +640,5 @@ async fn settings_expose_webhook_and_reject_invalid_target_before_saving() {
         true,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }

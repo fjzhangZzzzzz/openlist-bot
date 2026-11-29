@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f5f3ed" />
-    <title>OpenList Bot · 文件工作台</title>
+    <title>OpenList Bot · 资源检索</title>
     <link rel="stylesheet" href="/app.css" />
     <script src="/app.js" defer></script>
   </head>
@@ -14,17 +14,17 @@
         <span class="wordmark"
           ><span class="brand-icon">o/</span> OPENLIST</span
         >
-        <p class="eyebrow">YOUR FILES. ONE CONVERSATION.</p>
-        <h1>文件、资源、任务。<br />各有其位。</h1>
-        <p>搜索、浏览、下载。<br />你的私人文件工作台，随时掌握进度。</p>
+        <p class="eyebrow">SEARCH. SELECT. DOWNLOAD.</p>
+        <h1>找到想看的，<br />交给 115 下载。</h1>
+        <p>检索资源、选择下载链接、跟踪离线任务。</p>
         <div class="intro-footer">
           PRIVATE WORKSPACE <span>01 — WEB EDITION</span>
         </div>
       </div>
       <form id="login-form" class="login-form">
         <span class="eyebrow">WELCOME BACK</span>
-        <h2>登录工作台</h2>
-        <p class="muted">使用配置的账号，进入你的 OpenList。</p>
+        <h2>登录资源检索</h2>
+        <p class="muted">使用配置的账号进入资源检索和下载任务页面。</p>
         <label
           >用户名<input
             name="username"
@@ -52,9 +52,6 @@
         >
         <p class="eyebrow nav-caption">WORKSPACE / 工作区</p>
         <nav aria-label="功能导航">
-          <a href="#files" data-view="files"
-            ><span aria-hidden="true">▤</span>文件浏览</a
-          >
           <a href="#search" data-view="search"
             ><span aria-hidden="true">⌕</span>资源搜索</a
           >
@@ -68,9 +65,6 @@
         <button class="primary sidebar-download" data-command="/download">
           ＋ 新建下载
         </button>
-        <button class="quiet sidebar-settings" data-command="/settings">
-          ⚙ 下载与搜索设置
-        </button>
         <div class="sidebar-bottom">
           <div class="security-note">
             <span class="status-dot"></span
@@ -83,7 +77,7 @@
         <header class="topbar">
           <div>
             <span class="eyebrow">OPENLIST BOT / WORKSPACE</span>
-            <h1 id="view-title">文件浏览</h1>
+            <h1 id="view-title">资源搜索</h1>
           </div>
           <div class="topbar-actions">
             <span id="connection-label" class="connection-label"
@@ -91,14 +85,7 @@
             ><button class="primary compact" data-command="/download">
               ＋ 新建下载
             </button>
-            <details class="account-menu">
-              <summary aria-label="账号与设置">⚙</summary>
-              <div>
-                <button class="quiet" data-command="/settings">
-                  下载与搜索设置</button
-                ><button class="quiet" id="mobile-logout">退出登录</button>
-              </div>
-            </details>
+            <button class="quiet" id="mobile-logout">退出登录</button>
           </div>
         </header>
         <div id="preview-note" class="preview-note" hidden>
@@ -129,8 +116,7 @@
             <span class="eyebrow">QUICK COMMANDS</span>
             <h2>熟悉的命令，随时可用。</h2>
             <p>
-              输入 /browse、/search 或
-              /tasks，直接前往对应功能。普通文字用于搜索资源。
+              输入 /search 或 /tasks，直接前往对应功能。普通文字用于搜索资源。
             </p>
           </section>
         </div>
@@ -152,7 +138,7 @@
               aria-controls="command-suggestions"
               aria-expanded="false"
               autocomplete="off"
-              placeholder="搜索关键词，或输入 /browse、/download…"
+              placeholder="搜索影视名称，或输入 /download…"
               maxlength="512"
             /><button class="send" type="submit" aria-label="发送">↑</button>
           </form>

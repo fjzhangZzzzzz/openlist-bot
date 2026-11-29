@@ -426,6 +426,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Check OpenList login
     if let Err(e) = openlist.login().await {
         error!("Failed to connect to OpenList: {}", e);
+        if !telegram_enabled {
+            return Err(e);
+        }
     } else {
         info!("OpenList login check successful");
     }
@@ -445,11 +448,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         pansou_order: Mutex::new(VecDeque::new()),
     });
 
-    let monitor_bot = telegram_enabled.then(|| Bot::new(bot_token.clone()));
-    let monitor_ctx = bot_context.clone();
-    tokio::spawn(async move {
-        start_background_notifier(monitor_bot, monitor_ctx).await;
-    });
+    if telegram_enabled {
+        let monitor_bot = Some(Bot::new(bot_token.clone()));
+        let monitor_ctx = bot_context.clone();
+        tokio::spawn(async move {
+            start_background_notifier(monitor_bot, monitor_ctx).await;
+        });
+    } else {
+        info!("Web-only mode: skip the Telegram/admin offline-task monitor");
+    }
     let web_server = web::start(bot_context.clone()).await?;
     if !telegram_enabled {
         let server = web_server.expect("web configured for web-only mode");

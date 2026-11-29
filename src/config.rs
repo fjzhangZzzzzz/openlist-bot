@@ -14,6 +14,11 @@ pub struct UserConfig {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct OpenListConfig {
     pub openlist_host: String,
+    #[serde(default)]
+    pub openlist_username: String,
+    #[serde(default)]
+    pub openlist_password: String,
+    #[serde(default)]
     pub openlist_token: String,
     #[serde(default = "default_slash")]
     pub download_path: String,
@@ -132,6 +137,12 @@ pub struct WebConfig {
     pub bind: String,
     #[serde(default = "default_cookie_secure")]
     pub cookie_secure: bool,
+    /// Trust OIDC identity headers only when the TCP peer matches this proxy.
+    #[serde(default)]
+    pub trusted_proxy_ip: Option<std::net::IpAddr>,
+    /// Optional root-owned or service-owned durable history of submitted task IDs.
+    #[serde(default)]
+    pub task_ids_file: Option<std::path::PathBuf>,
 }
 
 fn default_web_bind() -> String {
@@ -224,6 +235,8 @@ mod tests {
             },
             openlist: OpenListConfig {
                 openlist_host: "http://localhost".into(),
+                openlist_username: String::new(),
+                openlist_password: String::new(),
                 openlist_token: "secret".into(),
                 download_path: "/old".into(),
                 download_tool: "tool".into(),

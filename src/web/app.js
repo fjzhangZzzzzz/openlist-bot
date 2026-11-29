@@ -134,9 +134,11 @@ async function loadSession() {
   $("login-screen").hidden = true;
   $("workspace").hidden = false;
   $("account").textContent = account.username;
-  $("security-label").textContent = account.secondary_required
-    ? "二级密码保护已启用"
-    : "登录密码保护已启用";
+  $("security-label").textContent = account.auth_method === "pocket-id"
+    ? "Pocket ID 身份已验证"
+    : account.secondary_required
+      ? "二级密码保护已启用"
+      : "登录密码保护已启用";
   return true;
 }
 function safeLink(url, text) {
@@ -210,7 +212,7 @@ const viewTitles = {
   tasks: "下载任务",
   commands: "快捷命令",
 };
-let activeView = "files";
+let activeView = "search";
 let currentPath = "";
 let lastFiles = null;
 let lastSearch = null;
@@ -262,9 +264,9 @@ function route(view, path) {
   if (globalThis.location) globalThis.location.hash = hash;
   else return navigate(view, path);
 }
-async function navigate(view = "files", path) {
+async function navigate(view = "search", path) {
   if (!account) return;
-  if (!viewTitles[view]) view = "files";
+  if (!viewTitles[view]) view = "search";
   setView(view);
   if (view === "files") {
     if (path !== undefined && path !== currentPath) {
@@ -283,7 +285,7 @@ async function navigate(view = "files", path) {
   }
 }
 function readRoute() {
-  const [view, query = ""] = (location.hash.slice(1) || "files").split("?");
+  const [view, query = ""] = (location.hash.slice(1) || "search").split("?");
   return navigate(
     view,
     new URLSearchParams(query).get("path") ?? undefined,
@@ -691,10 +693,15 @@ function drawSearch(data) {
         );
         const link = safeLink(item.url, "查看来源 ↗");
         if (link) main.append(link);
+        const submit = button(
+          item.pan_type === "magnet" ? "提交磁力" : "分享链接请在 115 官方转存",
+          () => item.pan_type === "magnet" && downloadDialog(item.url),
+        );
+        submit.disabled = item.pan_type !== "magnet";
         row.append(
           el("span", "↗", "row-icon"),
           main,
-          button("提交下载", () => downloadDialog(item.url)),
+          submit,
         );
         return row;
       },
@@ -707,6 +714,13 @@ function drawSearch(data) {
 function drawTasks(data) {
   $("view-content").replaceChildren();
   const view = tablePanel("下载队列", "每 30 秒自动更新 · 页面切换后暂停更新");
+  view.body.append(
+    el(
+      "p",
+      "任务状态只代表 OpenList 的任务记录，不等于文件已落盘。遇到失败、10008 或状态未知时，先核对 /Movies 或 /TV 普通目录，不要重复提交。",
+      "inline-warning",
+    ),
+  );
   const tools = el("div", null, "toolbar-actions");
   tools.append(
     button("立即更新", () => pollTasks(true)),
@@ -794,7 +808,7 @@ function renderTasks(data, target) {
       );
       return row;
     },
-    "这里暂无任务。可以提交下载，或切换其他状态查看。",
+    "这里暂无本工作台提交的任务。",
     "tasks",
   );
 }
@@ -905,11 +919,12 @@ async function downloadDialog(urls = "") {
   const sessionEpoch = authEpoch;
   const data = await busy(() => rawAction("tools"));
   if (epoch !== dialogEpoch || sessionEpoch !== authEpoch || !account) return;
-  if (!data.items.length)
+  const tools = data.items.filter((tool) => tool === "115 Open");
+  if (!tools.length)
     throw new Error("OpenList 没有可用的离线下载工具，请先配置下载工具。");
   openOperation(
     "新建离线下载",
-    "链接将交给 OpenList 中的下载工具处理。",
+    "每次选择一个链接和电影/电视剧暂存目录。提交成功不代表文件已落盘。",
     [
       {
         name: "urls",
@@ -917,27 +932,26 @@ async function downloadDialog(urls = "") {
         type: "textarea",
         value: urls,
         required: true,
-        note: "每行一个，最多 20 个。支持 HTTP(S)、magnet、ed2k。",
+        note: "只提交磁力链接；115 分享链接请使用 115 官方转存。",
       },
       {
         name: "tool",
         label: "下载工具",
-        options: data.items,
-        value: data.items.includes(account.download_tool)
-          ? account.download_tool
-          : data.items[0],
+        options: tools,
+        value: "115 Open",
         required: true,
       },
       {
         name: "path",
         label: "保存目录",
+        options: ["/Movies", "/TV"],
         value: account.download_path,
         required: true,
       },
     ],
     true,
     async (values, password) => {
-      await perform(
+      const result = await perform(
         "download",
         {
           ...values,
@@ -949,8 +963,7 @@ async function downloadDialog(urls = "") {
         },
         "提交离线下载",
       );
-      // A failed status refresh must not leave the submitted download dialog
-      // open: retrying that form would submit the download a second time.
+      if (result.state === "unknown") return;
       await route("tasks");
     },
   );
@@ -1069,9 +1082,6 @@ async function command(text) {
   const verb = match ? match[1].toLowerCase() : "/search";
   const argument = match ? (match[2] || "").trim() : text;
   switch (verb) {
-    case "/browse":
-      await route("files", argument || "");
-      break;
     case "/search":
       searchKeyword = argument;
       if (activeView !== "search") {
@@ -1090,16 +1100,10 @@ async function command(text) {
     case "/tasks":
       await route("tasks");
       break;
-    case "/refresh":
-      refreshDialog(argument || account.download_path);
-      break;
-    case "/settings":
-      await settingsDialog();
-      break;
     case "/help":
       route("commands");
       message(
-        "/search 关键词 — 搜索网盘资源\n/browse [路径] — 浏览存储与文件\n/download [链接] — 新建离线下载\n/tasks — 查看任务，页面打开时自动更新\n/refresh [路径] — 刷新缓存\n/settings — 下载和搜索源设置\n\n普通文字会作为搜索关键词。浏览目录后，可以上传、删除文件或新建文件夹。这里仅处理 OpenList 功能，不提供通用 AI 对话。\n\n会话最长 8 小时，对话仅保留在当前页面；关闭或刷新页面会清空。文件任务仍由 OpenList 继续执行。",
+        "/search 关键词 — 搜索影视资源\n/download [链接] — 将所选磁力或下载链接提交到 115 离线下载\n/tasks — 查看 OpenList 下载任务状态\n/help — 查看帮助\n\n普通文字会作为搜索关键词。提交后请在任务页跟踪状态；任务结果以 OpenList 实际目录内容为准。此页面仅用于检索、提交下载和查看任务，不提供文件管理操作。\n\n会话最长 8 小时；下载任务由 OpenList 继续执行。",
       );
       break;
     default:
@@ -1108,11 +1112,8 @@ async function command(text) {
 }
 const commandCatalog = [
   ["/search", "搜索网盘资源 · 可添加关键词"],
-  ["/browse", "浏览存储与文件 · 可添加路径"],
   ["/download", "新建离线下载 · 可添加链接"],
   ["/tasks", "查看下载任务"],
-  ["/refresh", "刷新文件缓存 · 可添加路径"],
-  ["/settings", "下载和搜索源设置"],
   ["/help", "查看命令帮助"],
 ];
 let suggestions = [];
@@ -1216,6 +1217,12 @@ $("login-form").addEventListener("submit", async (event) => {
   }
 });
 $("logout").addEventListener("click", async () => {
+  if (account?.auth_method === "pocket-id") {
+    window.location.assign(
+      "/oauth2/sign_out?rd=" + encodeURIComponent(window.location.origin + "/"),
+    );
+    return;
+  }
   authEpoch++;
   dialogEpoch++;
   try {
