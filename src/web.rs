@@ -24,7 +24,6 @@ use tokio::sync::{Mutex, Semaphore};
 type Error = (StatusCode, Json<Value>);
 type Result<T> = std::result::Result<T, Error>;
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
-const UPLOAD_LIMIT: usize = 16 * 1024 * 1024;
 
 fn err(status: StatusCode, message: &str) -> Error {
     (status, Json(json!({"error": message})))
