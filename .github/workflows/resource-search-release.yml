@@ -1,0 +1,35 @@
+name: Resource Search Linux Release
+
+on:
+  push:
+    branches: [codex/media-search-production-adapter]
+    tags: ["media-search-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust Linux target
+        run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-gnu
+      - name: Run tests
+        run: cargo +stable test --locked
+      - name: Build Linux amd64 binary
+        run: cargo +stable build --locked --release --target x86_64-unknown-linux-gnu
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/media-search-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          install -D -m 0755 target/x86_64-unknown-linux-gnu/release/openlist-bot dist/openlist-bot
+          tar -C dist -czf "openlist-bot-${GITHUB_REF_NAME}-linux-amd64.tar.gz" openlist-bot
+          sha256sum "openlist-bot-${GITHUB_REF_NAME}-linux-amd64.tar.gz" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            "openlist-bot-${GITHUB_REF_NAME}-linux-amd64.tar.gz" SHA256SUMS
