@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, Semaphore};
 
@@ -124,6 +124,129 @@ struct WebState {
 struct TaskRef {
     account: String,
     id: String,
+    #[serde(default)]
+    media_type_label: Option<String>,
+    #[serde(default)]
+    keyword: Option<String>,
+    #[serde(default)]
+    resource_title: Option<String>,
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default)]
+    target_path: Option<String>,
+    #[serde(default)]
+    submitted_at: Option<u64>,
+    #[serde(default)]
+    verification: Option<TaskVerification>,
+}
+
+struct TaskMetadata {
+    media_type_label: String,
+    keyword: Option<String>,
+    resource_title: Option<String>,
+    destination: String,
+    target_path: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct TaskVerification {
+    checked_at: u64,
+    complete: bool,
+    truncated: bool,
+    items: Vec<ObservedFile>,
+    error: Option<String>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ObservedFile {
+    path: String,
+    name: String,
+    size: i64,
+    is_dir: bool,
+    modified: Option<String>,
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+async fn inspect_task_directory(
+    client: &crate::api::openlist::OpenListClient,
+    target_path: &str,
+) -> TaskVerification {
+    const MAX_DIRECTORIES: usize = 6;
+    const MAX_ITEMS: usize = 20;
+    const PAGE_SIZE: usize = 20;
+
+    let mut pending = vec![(target_path.to_owned(), 0usize)];
+    let mut cursor = 0;
+    let mut items = Vec::new();
+    let mut truncated = false;
+    let mut failure = false;
+
+    while cursor < pending.len() {
+        if cursor >= MAX_DIRECTORIES {
+            truncated = true;
+            break;
+        }
+        let (path, depth) = pending[cursor].clone();
+        cursor += 1;
+        let (entries, page_complete) = match client.fs_list_refresh_page(&path, PAGE_SIZE).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!("task target directory check failed: {error}");
+                failure = true;
+                break;
+            }
+        };
+        if !page_complete {
+            truncated = true;
+        }
+
+        for entry in entries {
+            if items.len() >= MAX_ITEMS {
+                truncated = true;
+                break;
+            }
+            if valid_name(&entry.name).is_err() {
+                truncated = true;
+                continue;
+            }
+            let entry_path = format!("{}/{}", path.trim_end_matches('/'), entry.name);
+            if entry_path.len() > 512 {
+                truncated = true;
+                continue;
+            }
+            if entry.is_dir {
+                if depth == 0 && pending.len() < MAX_DIRECTORIES {
+                    pending.push((entry_path.clone(), depth + 1));
+                } else {
+                    truncated = true;
+                }
+            }
+            items.push(ObservedFile {
+                path: entry_path,
+                name: entry.name,
+                size: entry.size,
+                is_dir: entry.is_dir,
+                modified: entry.modified,
+            });
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    TaskVerification {
+        checked_at: unix_timestamp(),
+        complete: !failure && !truncated,
+        truncated,
+        items,
+        error: failure.then(|| "目标目录读取失败，请检查 OpenList 账号权限和目录路径。".into()),
+    }
 }
 
 fn routes(state: Arc<WebState>) -> Router {
@@ -214,6 +337,13 @@ pub async fn start(
                         .then(|| TaskRef {
                             account: "inbox".into(),
                             id: line.into(),
+                            media_type_label: None,
+                            keyword: None,
+                            resource_title: None,
+                            destination: None,
+                            target_path: None,
+                            submitted_at: None,
+                            verification: None,
                         })
                     })
                     .rev()
@@ -385,7 +515,12 @@ impl WebState {
         Ok(())
     }
 
-    async fn remember_task_id(&self, account: &str, task_id: String) -> bool {
+    async fn remember_task_id(
+        &self,
+        account: &str,
+        task_id: String,
+        metadata: TaskMetadata,
+    ) -> bool {
         let mut task_ids = self.task_ids.lock().await;
         if task_ids.len() >= 100 {
             task_ids.remove(0);
@@ -393,7 +528,35 @@ impl WebState {
         task_ids.push(TaskRef {
             account: account.into(),
             id: task_id,
+            media_type_label: Some(metadata.media_type_label),
+            keyword: metadata.keyword,
+            resource_title: metadata.resource_title,
+            destination: Some(metadata.destination),
+            target_path: Some(metadata.target_path),
+            submitted_at: Some(unix_timestamp()),
+            verification: None,
         });
+        self.persist_task_ids(&task_ids).await
+    }
+
+    async fn remember_task_verification(
+        &self,
+        account: &str,
+        task_id: &str,
+        verification: TaskVerification,
+    ) -> bool {
+        let mut task_ids = self.task_ids.lock().await;
+        let Some(task) = task_ids
+            .iter_mut()
+            .find(|task| task.account == account && task.id == task_id)
+        else {
+            return false;
+        };
+        task.verification = Some(verification);
+        self.persist_task_ids(&task_ids).await
+    }
+
+    async fn persist_task_ids(&self, task_ids: &[TaskRef]) -> bool {
         let Some(path) = &self.task_ids_file else {
             return true;
         };
@@ -512,6 +675,10 @@ async fn logout(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Resul
 struct Action {
     action: String,
     #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    task_account: String,
+    #[serde(default)]
     path: String,
     #[serde(default)]
     destination: String,
@@ -521,6 +688,8 @@ struct Action {
     name: String,
     #[serde(default)]
     keyword: String,
+    #[serde(default)]
+    resource_title: String,
     #[serde(default)]
     tool: String,
     #[serde(default)]
@@ -573,11 +742,11 @@ async fn action(
     state.authorize(&headers, peer.ip()).await?;
     if !matches!(
         input.action.as_str(),
-        "search" | "tools" | "download" | "tasks"
+        "search" | "tools" | "download" | "tasks" | "verify_task"
     ) {
         return Err(err(
             StatusCode::FORBIDDEN,
-            "仅开放资源搜索、115 离线提交和任务状态查询。",
+            "仅开放资源搜索、115 离线提交、任务状态查询及已提交任务的目标目录核对。",
         ));
     }
     let _permit = state
@@ -661,24 +830,97 @@ async fn action(
                 } else {
                     client
                 };
-                let mut task = task_client
+                let task = task_client
                     .get_offline_download_task_info(&task_ref.id)
                     .await
                     .map_err(|error| {
                         tracing::error!("web own-task detail lookup failed: {error}");
                         upstream(error)
                     })?;
-                match task.state {
-                    Some(2) => done.push(task),
-                    Some(0 | 1) => undone.push(task),
-                    _ => {
-                        task.error =
-                            Some("任务结果未确认。先在目标暂存目录核对文件，不要重复提交。".into());
-                        done.push(task);
-                    }
+                let result_state = match task.state {
+                    Some(0 | 1) => "running",
+                    Some(2) if task.error.as_deref().unwrap_or("").is_empty() => "succeeded",
+                    _ if !task.error.as_deref().unwrap_or("").is_empty() => "failed",
+                    _ => "unknown",
+                };
+                let mut task_value = serde_json::to_value(task)
+                    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "任务序列化失败"))?;
+                if let Some(object) = task_value.as_object_mut() {
+                    object.insert("result_state".into(), json!(result_state));
+                    object.insert("media_type_label".into(), json!(task_ref.media_type_label));
+                    object.insert("keyword".into(), json!(task_ref.keyword));
+                    object.insert("resource_title".into(), json!(task_ref.resource_title));
+                    object.insert("destination".into(), json!(task_ref.destination));
+                    object.insert("target_path".into(), json!(task_ref.target_path));
+                    object.insert("submitted_at".into(), json!(task_ref.submitted_at));
+                    object.insert("task_account".into(), json!(task_ref.account));
+                    object.insert("verification".into(), json!(task_ref.verification));
+                }
+                if result_state == "running" {
+                    undone.push(task_value);
+                } else {
+                    done.push(task_value);
                 }
             }
             json!({"kind": "tasks", "undone": undone, "done": done})
+        }
+        "verify_task" => {
+            let task_ref = state
+                .task_ids
+                .lock()
+                .await
+                .iter()
+                .find(|task| task.id == input.task_id && task.account == input.task_account)
+                .cloned()
+                .ok_or_else(|| bad("找不到本工作台记录的下载任务"))?;
+            let destination = task_ref
+                .destination
+                .as_deref()
+                .ok_or_else(|| bad("此旧任务没有保存目标目录，无法自动核对"))?;
+            let target_path = task_ref
+                .target_path
+                .as_deref()
+                .ok_or_else(|| bad("此旧任务没有保存目标目录，无法自动核对"))?;
+            valid_path(target_path)?;
+            let config = state.ctx.config.read().await;
+            let mapped = config.openlist.media_types.iter().any(|media_type| {
+                if destination == "inbox" && task_ref.account == "inbox" {
+                    media_type.inbox_path == target_path
+                } else if destination == "videos" && task_ref.account == "videos" {
+                    media_type.videos_path == target_path
+                } else {
+                    false
+                }
+            });
+            if !mapped {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "任务目标路径不再匹配当前配置，已停止目录核对。",
+                ));
+            }
+            let target_client = if task_ref.account == "videos" {
+                state
+                    .ctx
+                    .library_openlist
+                    .as_ref()
+                    .ok_or_else(|| bad("视频库账号未配置"))?
+            } else {
+                &state.ctx.openlist
+            };
+            drop(config);
+            let verification = inspect_task_directory(target_client, target_path).await;
+            let saved = state
+                .remember_task_verification(&task_ref.account, &task_ref.id, verification.clone())
+                .await;
+            if !saved {
+                tracing::error!("OpenList task directory verification could not be persisted");
+            }
+            json!({
+                "kind": "verification",
+                "task_id": task_ref.id,
+                "verification": verification,
+                "saved": saved,
+            })
         }
         "tools" => {
             // 115 Open is registered by the target storage driver and is not
@@ -710,7 +952,18 @@ async fn action(
                 return Err(bad("媒体类型映射路径无效"));
             }
             let target_path = target_path.clone();
+            let media_type_label = media_type.label.clone();
             drop(config);
+            if input.keyword.len() > 512
+                || input.resource_title.len() > 512
+                || input
+                    .keyword
+                    .chars()
+                    .chain(input.resource_title.chars())
+                    .any(char::is_control)
+            {
+                return Err(bad("检索关键词或资源标题无效"));
+            }
             if input.urls.len() != 1 || input.tool != "115 Open" {
                 return Err(bad("每次只允许选择一个链接，并使用 115 Open"));
             }
@@ -725,8 +978,23 @@ async fn action(
                 .await
                 .map_err(upstream)?;
             if let Some(task_id) = task_id {
-                if state.remember_task_id(account, task_id).await {
-                    json!({"kind": "message", "state": "submitted", "text": "OpenList 已接收提交请求。该状态不代表文件已落盘；稍后在任务页核对目标目录。若状态异常，先核对目标目录，不要重复提交。"})
+                if state
+                    .remember_task_id(
+                        account,
+                        task_id,
+                        TaskMetadata {
+                            media_type_label,
+                            keyword: (!input.keyword.trim().is_empty())
+                                .then(|| input.keyword.trim().to_owned()),
+                            resource_title: (!input.resource_title.trim().is_empty())
+                                .then(|| input.resource_title.trim().to_owned()),
+                            destination: input.destination.clone(),
+                            target_path,
+                        },
+                    )
+                    .await
+                {
+                    json!({"kind": "message", "state": "submitted", "text": "OpenList 已接收提交请求。该状态不代表文件已落盘；任务异常时可在任务卡刷新目标目录查看文件证据，不要仅凭目录中有文件就认定下载完整。"})
                 } else {
                     tracing::error!(
                         "OpenList task history could not be persisted after submission"

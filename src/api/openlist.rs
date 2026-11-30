@@ -232,6 +232,61 @@ impl OpenListClient {
         self.fs_list_inner(path, true, true).await
     }
 
+    pub async fn fs_list_refresh_page(
+        &self,
+        path: &str,
+        per_page: usize,
+    ) -> Result<(Vec<FileItem>, bool), Box<dyn std::error::Error + Send + Sync>> {
+        if per_page == 0 || per_page > 100 {
+            return Err("OpenList page size must be between 1 and 100".into());
+        }
+        let url = format!("{}/api/fs/list", self.host.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "path": path,
+            "page": 1,
+            "per_page": per_page,
+            "refresh": true
+        });
+        let response = self
+            .client
+            .post(&url)
+            .headers(self.authorization_headers().await?)
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            return Err(format!("fs_list failed: {}", status).into());
+        }
+        let response: OpenListAPIResponse<serde_json::Value> = serde_json::from_str(&text)?;
+        if response.code != 200 {
+            return Err(format!("fs_list API error: {}", response.message).into());
+        }
+        let data = response
+            .data
+            .ok_or("OpenList returned no directory listing")?;
+        if data.is_array() {
+            let entries: Vec<FileItem> = serde_json::from_value(data)?;
+            let complete = entries.len() < per_page;
+            return Ok((entries, complete));
+        }
+        let content = data
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .or_else(|| {
+                (data.get("total").and_then(serde_json::Value::as_u64) == Some(0)).then(Vec::new)
+            })
+            .ok_or("OpenList returned an invalid directory listing")?;
+        let total = data.get("total").and_then(serde_json::Value::as_u64);
+        let complete = total.is_some_and(|total| total <= content.len() as u64);
+        Ok((
+            serde_json::from_value(serde_json::Value::Array(content))?,
+            complete,
+        ))
+    }
+
     async fn fs_list_inner(
         &self,
         path: &str,

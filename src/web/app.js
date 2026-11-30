@@ -695,7 +695,12 @@ function drawSearch(data) {
         if (link) main.append(link);
         const submit = button(
           item.pan_type === "magnet" ? "提交磁力" : "分享链接请在 115 官方转存",
-          () => item.pan_type === "magnet" && downloadDialog(item.url),
+          () =>
+            item.pan_type === "magnet" &&
+            downloadDialog(item.url, {
+              keyword: data.keyword || searchKeyword,
+              resource_title: item.name || "",
+            }),
         );
         submit.disabled = item.pan_type !== "magnet";
         row.append(
@@ -717,7 +722,7 @@ function drawTasks(data) {
   view.body.append(
     el(
       "p",
-      "任务状态只代表 OpenList 的任务记录，不等于文件已落盘。遇到失败、10008 或状态未知时，先核对所选目标目录，不要重复提交。",
+      "OpenList 任务状态与目录内容分开显示。遇到失败、10008 或状态未知时，可刷新目标目录查看文件证据；目录中已有文件不一定由该任务产生，也不代表内容完整。请核对后再决定是否重试。",
       "inline-warning",
     ),
   );
@@ -731,14 +736,14 @@ function drawTasks(data) {
   const counts = {
     all: data.undone.length + data.done.length,
     running: data.undone.length,
-    done: data.done.filter((x) => !x.error).length,
-    failed: data.done.filter((x) => x.error).length,
+    done: data.done.filter((x) => x.result_state === "succeeded").length,
+    failed: data.done.filter((x) => x.result_state !== "succeeded").length,
   };
   for (const [key, label] of [
     ["all", "全部"],
     ["running", "进行中"],
-    ["done", "已结束"],
-    ["failed", "失败"],
+    ["done", "已完成"],
+    ["failed", "需核对"],
   ]) {
     const tab = button(
       `${label} ${counts[key]}`,
@@ -766,8 +771,8 @@ function renderTasks(data, target) {
       (taskFilter === "running"
         ? !t.finished
         : taskFilter === "failed"
-          ? t.finished && t.error
-          : t.finished && !t.error),
+          ? t.finished && t.result_state !== "succeeded"
+          : t.finished && t.result_state === "succeeded"),
   );
   paged(
     target,
@@ -775,33 +780,124 @@ function renderTasks(data, target) {
     (task) => {
       const row = el("div", null, "task-row");
       const main = el("div", null, "row-main");
+      const title = [task.media_type_label, task.keyword, task.resource_title]
+        .filter((value) => typeof value === "string" && value.trim())
+        .join(" · ");
+      const statusText = task.error || task.status ||
+        (task.result_state === "succeeded"
+          ? "OpenList 已完成"
+          : task.result_state === "failed"
+            ? "OpenList 报告失败"
+            : task.finished
+              ? "OpenList 状态未确认"
+              : "正在下载");
       main.append(
-        el("strong", task.name),
-        el(
-          "small",
-          task.error ||
-            task.status ||
-            (task.finished ? "任务已结束" : "正在下载"),
-        ),
+        el("strong", title || task.name || "未命名任务"),
+        el("small", statusText),
       );
+      if (task.target_path)
+        main.append(
+          el(
+            "small",
+            [
+              task.destination === "inbox"
+                ? "暂存"
+                : task.destination === "videos"
+                  ? "直接入库"
+                  : task.destination,
+              task.target_path,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          ),
+        );
+      if (task.verification) {
+        const verification = task.verification;
+        main.append(
+          el(
+            "small",
+            `目录核对时间：${new Date(verification.checked_at * 1000).toLocaleString()}`,
+          ),
+        );
+        if (verification.error) {
+          main.append(el("small", verification.error, "inline-warning"));
+        } else if (!verification.items.length) {
+          main.append(
+            el("small", "目录中未发现可显示内容；这不能单独判定任务失败。"),
+          );
+        } else {
+          main.append(
+            el(
+              "small",
+              verification.complete
+                ? "目标目录内容（不保证均由本任务产生）："
+                : "目标目录部分内容（列表已截断，不能确认完整）：",
+            ),
+          );
+          for (const item of verification.items.slice(0, 5))
+            main.append(
+              el(
+                "small",
+                `${item.is_dir ? "文件夹" : size(item.size)} · ${item.path}`,
+              ),
+            );
+          if (verification.items.length > 5)
+            main.append(
+              el("small", `另有 ${verification.items.length - 5} 项未展示。`),
+            );
+        }
+      }
       const progress = el("progress");
       progress.max = 100;
       progress.value = Math.min(100, Math.max(0, Number(task.progress) || 0));
-      progress.setAttribute("aria-label", `${task.name} 下载进度`);
+      progress.setAttribute("aria-label", `${title || task.name} 下载进度`);
       if (!task.finished) main.append(progress);
+      if (
+        task.finished &&
+        task.target_path &&
+        task.task_account
+      ) {
+        main.append(
+          button("刷新并查看目标目录", async () => {
+            const result = await busy(() =>
+              rawAction("verify_task", {
+                task_id: task.id,
+                task_account: task.task_account,
+              }),
+            );
+            for (const bucket of [lastTasks.undone, lastTasks.done]) {
+              const tracked = bucket.find(
+                (item) =>
+                  item.id === task.id &&
+                  item.task_account === task.task_account,
+              );
+              if (tracked) tracked.verification = result.verification;
+            }
+            drawTasks(lastTasks);
+            notice(
+              result.saved
+                ? "目录核对结果已保存。"
+                : "目录结果已显示，但任务记录未能持久化；服务重启后可能丢失。",
+            );
+          }, "compact"),
+        );
+      }
+      const failed = task.result_state === "failed";
       row.append(
         el(
           "span",
-          task.error ? "!" : task.finished ? "✓" : "↓",
-          `task-symbol ${task.error ? "failed" : ""}`,
+          failed ? "!" : task.result_state === "unknown" ? "?" : task.finished ? "✓" : "↓",
+          `task-symbol ${failed ? "failed" : ""}`,
         ),
         main,
         el(
           "span",
           task.finished
-            ? task.error
-              ? "失败"
-              : "已结束"
+            ? task.result_state === "succeeded"
+              ? "已完成"
+              : task.result_state === "failed"
+                ? "失败"
+                : "需核对"
             : `${progress.value.toFixed(0)}%`,
           "task-status",
         ),
@@ -913,7 +1009,7 @@ $("operation-dialog").addEventListener("close", () => {
   dialogAction = null;
 });
 
-async function downloadDialog(urls = "") {
+async function downloadDialog(urls = "", metadata = {}) {
   if (dialogPending || !account) return;
   const epoch = ++dialogEpoch;
   const sessionEpoch = authEpoch;
@@ -956,6 +1052,20 @@ async function downloadDialog(urls = "") {
         labels: (account.media_types || []).map((type) => type.label),
         value: (account.media_types || [])[0]?.id,
         required: true,
+      },
+      {
+        name: "keyword",
+        label: "检索关键词",
+        type: "text",
+        value: metadata.keyword || "",
+        note: "来自本次搜索；手动提交时可留空。",
+      },
+      {
+        name: "resource_title",
+        label: "资源标题",
+        type: "text",
+        value: metadata.resource_title || "",
+        note: "用于识别任务卡，不会修改下载文件名。",
       },
     ],
     true,
