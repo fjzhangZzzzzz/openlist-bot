@@ -830,18 +830,43 @@ async fn action(
                 } else {
                     client
                 };
-                let task = task_client
+                let (task, result_state) = match task_client
                     .get_offline_download_task_info(&task_ref.id)
                     .await
-                    .map_err(|error| {
+                {
+                    Ok(Some(task)) => {
+                        let result_state = match task.state {
+                            Some(0 | 1) => "running",
+                            Some(2) if task.error.as_deref().unwrap_or("").is_empty() => {
+                                "succeeded"
+                            }
+                            _ if !task.error.as_deref().unwrap_or("").is_empty() => "failed",
+                            _ => "unknown",
+                        };
+                        (task, result_state)
+                    }
+                    Ok(None) => (
+                        crate::api::openlist::TaskInfo {
+                            id: task_ref.id.clone(),
+                            name: task_ref
+                                .resource_title
+                                .clone()
+                                .unwrap_or_else(|| "OpenList 任务记录已不存在".into()),
+                            status: Some(
+                                "OpenList 中已无此任务记录，实际下载/落盘状态未知。".into(),
+                            ),
+                            state: None,
+                            start_time: None,
+                            progress: 0.0,
+                            total_bytes: 0,
+                            error: None,
+                        },
+                        "unknown",
+                    ),
+                    Err(error) => {
                         tracing::error!("web own-task detail lookup failed: {error}");
-                        upstream(error)
-                    })?;
-                let result_state = match task.state {
-                    Some(0 | 1) => "running",
-                    Some(2) if task.error.as_deref().unwrap_or("").is_empty() => "succeeded",
-                    _ if !task.error.as_deref().unwrap_or("").is_empty() => "failed",
-                    _ => "unknown",
+                        return Err(upstream(error));
+                    }
                 };
                 let mut task_value = serde_json::to_value(task)
                     .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "任务序列化失败"))?;

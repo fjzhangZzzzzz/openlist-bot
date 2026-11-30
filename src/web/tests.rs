@@ -52,6 +52,7 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
         let uploaded = uploaded.clone();
         async move {
             let path = request.uri().path().to_string();
+            let query = request.uri().query().unwrap_or_default().to_string();
             let concurrent_upload = request.headers().get("file-path").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("concurrent"));
             if path == "/api/search" {
                 return Json(json!({"code":200,"data":{"merged_by_type":{
@@ -61,6 +62,12 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
                 }}}));
             }
             assert_eq!(request.headers().get("authorization").unwrap(), "mock-openlist-token");
+            if path == "/api/task/offline_download/info" && query == "tid=missing-task" {
+                return Json(json!({"code":404,"message":"task not found","data":null}));
+            }
+            if path == "/api/task/offline_download/info" && query == "tid=task-ok" {
+                return Json(json!({"code":200,"message":"success","data":{"id":"task-ok","name":"正常任务.zip","status":"完成","state":2,"progress":100}}));
+            }
             let body = to_bytes(request.into_body(), UPLOAD_LIMIT).await.unwrap();
             let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let data = match path.as_str() {
@@ -212,6 +219,63 @@ async fn sign_in(app: &Router) -> String {
         .unwrap();
     assert!(cookie.contains("HttpOnly; SameSite=Strict"));
     cookie.split(';').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn missing_openlist_task_does_not_block_other_tasks() {
+    let (state, _) = fixture().await;
+    state.task_ids.lock().await.extend([
+        TaskRef {
+            account: "inbox".into(),
+            id: "missing-task".into(),
+            media_type_label: Some("电影".into()),
+            keyword: Some("测试关键词".into()),
+            resource_title: Some("已归档资源".into()),
+            destination: Some("inbox".into()),
+            target_path: Some("/Movies".into()),
+            submitted_at: Some(1),
+            verification: None,
+        },
+        TaskRef {
+            account: "inbox".into(),
+            id: "task-ok".into(),
+            media_type_label: None,
+            keyword: None,
+            resource_title: None,
+            destination: None,
+            target_path: None,
+            submitted_at: None,
+            verification: None,
+        },
+    ]);
+    let app = routes(state);
+    let cookie = sign_in(&app).await;
+    let response = request(
+        &app,
+        "/api/action",
+        json!({"action":"tasks"}),
+        Some(&cookie),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["kind"], "tasks");
+    let done = body["done"].as_array().unwrap();
+    assert_eq!(done.len(), 2);
+    let missing = done
+        .iter()
+        .find(|task| task["id"] == "missing-task")
+        .unwrap();
+    assert_eq!(missing["result_state"], "unknown");
+    assert_eq!(missing["media_type_label"], "电影");
+    assert_eq!(missing["resource_title"], "已归档资源");
+    assert!(missing["status"]
+        .as_str()
+        .unwrap()
+        .contains("实际下载/落盘状态未知"));
+    let present = done.iter().find(|task| task["id"] == "task-ok").unwrap();
+    assert_eq!(present["result_state"], "succeeded");
 }
 
 #[tokio::test]

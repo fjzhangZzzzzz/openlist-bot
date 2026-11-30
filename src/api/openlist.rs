@@ -508,7 +508,7 @@ impl OpenListClient {
     pub async fn get_offline_download_task_info(
         &self,
         task_id: &str,
-    ) -> Result<TaskInfo, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<TaskInfo>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!(
             "{}/api/task/offline_download/info",
             self.host.trim_end_matches('/')
@@ -526,6 +526,9 @@ impl OpenListClient {
             return Err(format!("task info HTTP {}", status).into());
         }
         let response: OpenListAPIResponse<serde_json::Value> = serde_json::from_str(&text)?;
+        if response.code == 404 {
+            return Ok(None);
+        }
         if response.code != 200 {
             return Err(format!("task info API error {}", response.code).into());
         }
@@ -545,7 +548,7 @@ impl OpenListClient {
         if task.id != task_id {
             return Err("OpenList returned a different task".into());
         }
-        Ok(task)
+        Ok(Some(task))
     }
 
     pub async fn get_offline_download_undone_task(
