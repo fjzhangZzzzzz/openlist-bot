@@ -114,6 +114,8 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
             openlist_token: "mock-openlist-token".into(),
             download_path: "/资料".into(),
             download_tool: "qbittorrent".into(),
+            library_account: None,
+            media_types: vec![],
         },
         pansou: Some(PanSouConfig {
             pansou_host: host,
@@ -127,6 +129,7 @@ async fn fixture() -> (Arc<WebState>, Arc<AtomicUsize>) {
     let client = reqwest::Client::new();
     let ctx = Arc::new(BotContext {
         openlist: OpenListClient::new(&config, client.clone()),
+        library_openlist: None,
         pansou: PanSouClient::new(&config, client.clone()),
         http_client: client,
         config: Arc::new(RwLock::new(config)),
