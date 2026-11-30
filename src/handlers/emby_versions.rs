@@ -424,17 +424,17 @@ mod tests {
         let root = Path::new("/movies/115");
         let first = Movie {
             id: "1".into(),
-            path: Some("/movies/storage/old-a/ABC-123 - 4K.(mp4).strm".into()),
+            path: Some("/movies/115/old-a/ABC-123 - 4K.(mp4).strm".into()),
             provider_ids: Some(BTreeMap::from([("tmdb".into(), Some("123".into()))])),
         };
         let second = Movie {
             id: "2".into(),
-            path: Some("/movies/storage/old-b/ABC-123 - 1080p.(mp4).strm".into()),
+            path: Some("/movies/115/old-b/ABC-123 - 1080p.(mp4).strm".into()),
             provider_ids: Some(BTreeMap::from([("Tmdb".into(), Some("123".into()))])),
         };
         let incoming = Movie {
             id: "3".into(),
-            path: Some("/movies/storage/ABC-123/ABC-123 - 720p.(mp4).strm".into()),
+            path: Some("/movies/115/ABC-123/ABC-123 - 720p.(mp4).strm".into()),
             provider_ids: None,
         };
         let mut all = [first, second, incoming];
@@ -453,7 +453,7 @@ mod tests {
         all[2].provider_ids = Some(BTreeMap::from([("tmdb".into(), Some("999".into()))]));
         assert!(!safe_to_merge(root, "ABC-123", &all, &visible));
         all[2].provider_ids = None;
-        all[2].path = Some("/movies/storage/ABC-123/ABC-123 - part2.(mp4).strm".into());
+        all[2].path = Some("/movies/115/ABC-123/ABC-123 - part2.(mp4).strm".into());
         assert!(!safe_to_merge(root, "ABC-123", &all, &visible));
     }
 }
