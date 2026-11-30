@@ -84,11 +84,10 @@ pub struct OpenListClient {
 
 impl OpenListClient {
     pub fn new(config: &Config, client: reqwest::Client) -> Self {
-        Self {
-            client,
-            host: config.openlist.openlist_host.clone(),
-            token: Arc::new(RwLock::new(config.openlist.openlist_token.clone())),
-            credentials: (!config.openlist.openlist_username.is_empty()
+        Self::with_account(
+            config.openlist.openlist_host.clone(),
+            config.openlist.openlist_token.clone(),
+            (!config.openlist.openlist_username.is_empty()
                 || !config.openlist.openlist_password.is_empty())
             .then(|| {
                 (
@@ -96,6 +95,21 @@ impl OpenListClient {
                     config.openlist.openlist_password.clone(),
                 )
             }),
+            client,
+        )
+    }
+
+    pub fn with_account(
+        host: String,
+        token: String,
+        credentials: Option<(String, String)>,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            client,
+            host,
+            token: Arc::new(RwLock::new(token)),
+            credentials,
             last_token_at: Arc::new(Mutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
         }
@@ -742,6 +756,8 @@ mod tests {
                 openlist_token: "token".into(),
                 download_path: "/".into(),
                 download_tool: "tool".into(),
+                library_account: None,
+                media_types: vec![],
             },
             pansou: None,
             proxy: None,
@@ -841,8 +857,10 @@ mod tests {
                 openlist_username: "media-search".into(),
                 openlist_password: "one-time-password".into(),
                 openlist_token: String::new(),
-                download_path: "/Movies".into(),
+                download_path: "/".into(),
                 download_tool: "115 Open".into(),
+                library_account: None,
+                media_types: vec![],
             },
             pansou: None,
             proxy: None,

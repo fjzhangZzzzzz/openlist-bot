@@ -8,20 +8,20 @@ const folders = new Map([
   [
     "/",
     [
-      { name: "115", is_dir: true, size: 0 },
+      { name: "storage", is_dir: true, size: 0 },
       { name: "夸克", is_dir: true, size: 0 },
     ],
   ],
   [
-    "/115",
+    "/storage",
     [
-      { name: "girl", is_dir: true, size: 0 },
-      { name: "电影", is_dir: true, size: 0 },
+      { name: "inbox", is_dir: true, size: 0 },
+      { name: "library", is_dir: true, size: 0 },
       { name: "资料", is_dir: true, size: 0 },
     ],
   ],
   [
-    "/storage/girl",
+    "/storage/inbox",
     [
       { name: "收藏", is_dir: true, size: 0 },
       { name: "待整理", is_dir: true, size: 0 },
@@ -33,13 +33,13 @@ const folders = new Map([
     ],
   ],
   [
-    "/storage/电影",
+    "/storage/library",
     [
       { name: "星际穿越 (2014)", is_dir: true, size: 0 },
       { name: "流浪地球 (2019)", is_dir: true, size: 0 },
     ],
   ],
-  ["/storage/资料", [{ name: "使用说明.pdf", is_dir: false, size: 1250000 }]],
+  ["/storage/documents", [{ name: "使用说明.pdf", is_dir: false, size: 1250000 }]],
   [
     "/夸克",
     [
@@ -52,8 +52,9 @@ let session = {
   smartstrm: { enabled: false, webhook_url: "" },
   username: "本地预览",
   secondary_required: false,
-  download_path: "/storage/girl",
-  download_tool: "115 Cloud",
+  download_path: "/",
+  download_tool: "115 Open",
+  media_types: [{ id: "example", label: "示例类型" }],
   allowed_sources: ["115", "quark", "magnet"],
   upload_limit: 16777216,
 };

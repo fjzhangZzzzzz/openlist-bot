@@ -717,7 +717,7 @@ function drawTasks(data) {
   view.body.append(
     el(
       "p",
-      "任务状态只代表 OpenList 的任务记录，不等于文件已落盘。遇到失败、10008 或状态未知时，先核对 /Movies 或 /TV 普通目录，不要重复提交。",
+      "任务状态只代表 OpenList 的任务记录，不等于文件已落盘。遇到失败、10008 或状态未知时，先核对所选目标目录，不要重复提交。",
       "inline-warning",
     ),
   );
@@ -867,7 +867,7 @@ function openOperation(title, description, fields, sensitive, action) {
     node.name = field.name;
     node.required = Boolean(field.required);
     if (field.options)
-      field.options.forEach((v) => node.append(new Option(v, v)));
+      field.options.forEach((v, index) => node.append(new Option(field.labels?.[index] || v, v)));
     else if (field.type !== "textarea") node.type = field.type || "text";
     if (node.type !== "file") node.value = field.value || "";
     label.append(node);
@@ -924,7 +924,7 @@ async function downloadDialog(urls = "") {
     throw new Error("OpenList 没有可用的离线下载工具，请先配置下载工具。");
   openOperation(
     "新建离线下载",
-    "每次选择一个链接和电影/电视剧暂存目录。提交成功不代表文件已落盘。",
+    "选择暂存或直接入库，再选择媒体类型。提交成功不代表文件已落盘。",
     [
       {
         name: "urls",
@@ -942,10 +942,19 @@ async function downloadDialog(urls = "") {
         required: true,
       },
       {
-        name: "path",
-        label: "保存目录",
-        options: ["/Movies", "/TV"],
-        value: account.download_path,
+        name: "destination",
+        label: "目标位置",
+        options: ["inbox", "videos"],
+        labels: ["暂存待确认", "直接入库"],
+        value: "inbox",
+        required: true,
+      },
+      {
+        name: "media_type_id",
+        label: "媒体类型",
+        options: (account.media_types || []).map((type) => type.id),
+        labels: (account.media_types || []).map((type) => type.label),
+        value: (account.media_types || [])[0]?.id,
         required: true,
       },
     ],

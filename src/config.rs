@@ -24,6 +24,26 @@ pub struct OpenListConfig {
     pub download_path: String,
     #[serde(default = "default_download_tool")]
     pub download_tool: String,
+    #[serde(default)]
+    pub library_account: Option<OpenListAccount>,
+    #[serde(default)]
+    pub media_types: Vec<MediaType>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct OpenListAccount {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct MediaType {
+    pub id: String,
+    pub label: String,
+    pub inbox_path: String,
+    pub videos_path: String,
+    #[serde(default)]
+    pub processor_profile: String,
 }
 
 fn default_slash() -> String {
@@ -172,6 +192,7 @@ impl Config {
             }
         };
         let config: Config = serde_yaml::from_str(&content)?;
+        config.openlist.validate_media_types()?;
         config.smartstrm.validate()?;
         if let Some(post_download) = &config.post_download {
             post_download.validate()?;
@@ -218,6 +239,45 @@ impl Config {
     }
 }
 
+impl OpenListConfig {
+    pub fn validate_media_types(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut ids = std::collections::HashSet::new();
+        for media_type in &self.media_types {
+            if media_type.id.is_empty()
+                || media_type.id.len() > 64
+                || !media_type
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                || !ids.insert(&media_type.id)
+            {
+                return Err("openlist.media_types contains an invalid or duplicate id".into());
+            }
+            for path in [&media_type.inbox_path, &media_type.videos_path] {
+                let path = Path::new(path);
+                if !path.is_absolute()
+                    || path == Path::new("/")
+                    || path.to_string_lossy().contains('\\')
+                    || path.components().any(|part| {
+                        matches!(
+                            part,
+                            std::path::Component::ParentDir | std::path::Component::CurDir
+                        )
+                    })
+                {
+                    return Err("openlist.media_types paths must be safe absolute paths below the storage root".into());
+                }
+            }
+        }
+        if !self.media_types.is_empty() && self.library_account.is_none() {
+            return Err(
+                "openlist.library_account is required when media_types are configured".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +300,8 @@ mod tests {
                 openlist_token: "secret".into(),
                 download_path: "/old".into(),
                 download_tool: "tool".into(),
+                library_account: None,
+                media_types: vec![],
             },
             pansou: None,
             proxy: None,

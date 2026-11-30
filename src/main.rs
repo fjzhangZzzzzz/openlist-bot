@@ -115,6 +115,7 @@ pub struct PathRegistry {
 pub struct BotContext {
     pub config: Arc<RwLock<Config>>,
     pub openlist: OpenListClient,
+    pub library_openlist: Option<OpenListClient>,
     pub pansou: PanSouClient,
     pub http_client: reqwest::Client,
 
@@ -421,6 +422,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let http_client = build_client(&config)?;
     let openlist = OpenListClient::new(&config, http_client.clone());
+    let library_openlist = config.openlist.library_account.as_ref().map(|account| {
+        OpenListClient::with_account(
+            config.openlist.openlist_host.clone(),
+            String::new(),
+            Some((account.username.clone(), account.password.clone())),
+            http_client.clone(),
+        )
+    });
     let pansou = PanSouClient::new(&config, http_client.clone());
 
     // Check OpenList login
@@ -432,10 +441,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         info!("OpenList login check successful");
     }
+    if let Some(library_client) = &library_openlist {
+        if let Err(error) = library_client.login().await {
+            error!("Failed to connect to configured library account: {}", error);
+            return Err(error);
+        }
+    }
 
     let bot_context = Arc::new(BotContext {
         config: Arc::new(RwLock::new(config)),
         openlist,
+        library_openlist,
         pansou,
         http_client,
         user_states: Mutex::new(HashMap::new()),

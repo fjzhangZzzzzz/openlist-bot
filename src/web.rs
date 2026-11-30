@@ -113,11 +113,17 @@ struct WebState {
     ctx: Arc<BotContext>,
     config: WebConfig,
     sessions: Mutex<HashMap<String, Session>>,
-    task_ids: Mutex<Vec<String>>,
+    task_ids: Mutex<Vec<TaskRef>>,
     task_ids_file: Option<std::path::PathBuf>,
     attempts: Mutex<HashMap<IpAddr, Attempt>>,
     hashing: Arc<Semaphore>,
     operations: Semaphore,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct TaskRef {
+    account: String,
+    id: String,
 }
 
 fn routes(state: Arc<WebState>) -> Router {
@@ -195,12 +201,23 @@ pub async fn start(
             Ok(contents) => {
                 let mut ids = contents
                     .lines()
-                    .filter(|id| {
-                        !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+                    .filter_map(|line| {
+                        if let Ok(task) = serde_json::from_str::<TaskRef>(line) {
+                            return (!task.id.is_empty()
+                                && task.id.len() <= 256
+                                && !task.id.chars().any(char::is_control))
+                            .then_some(task);
+                        }
+                        (!line.is_empty()
+                            && line.len() <= 256
+                            && !line.chars().any(char::is_control))
+                        .then(|| TaskRef {
+                            account: "inbox".into(),
+                            id: line.into(),
+                        })
                     })
                     .rev()
                     .take(100)
-                    .map(str::to_owned)
                     .collect::<Vec<_>>();
                 ids.reverse();
                 ids
@@ -368,16 +385,23 @@ impl WebState {
         Ok(())
     }
 
-    async fn remember_task_id(&self, task_id: String) -> bool {
+    async fn remember_task_id(&self, account: &str, task_id: String) -> bool {
         let mut task_ids = self.task_ids.lock().await;
         if task_ids.len() >= 100 {
             task_ids.remove(0);
         }
-        task_ids.push(task_id);
+        task_ids.push(TaskRef {
+            account: account.into(),
+            id: task_id,
+        });
         let Some(path) = &self.task_ids_file else {
             return true;
         };
-        let mut contents = task_ids.join("\n");
+        let mut contents = task_ids
+            .iter()
+            .filter_map(|task| serde_json::to_string(task).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
         contents.push('\n');
         let temporary = path.with_extension("tmp");
         if tokio::fs::write(&temporary, contents).await.is_err() {
@@ -468,7 +492,7 @@ async fn session(
     let proxy_user = state.authorize(&headers, peer.ip()).await?;
     let config = state.ctx.config.read().await;
     Ok(Json(
-        json!({"username": proxy_user.as_deref().unwrap_or(&state.config.username), "auth_method": if proxy_user.is_some() { "pocket-id" } else { "password" }, "secondary_required": state.config.secondary_password_hash.is_some(), "download_path": config.openlist.download_path, "download_tool": config.openlist.download_tool, "allowed_sources": config.search.allowed_sources, "pansou_enabled": config.pansou.is_some(), "smartstrm": config.smartstrm}),
+        json!({"username": proxy_user.as_deref().unwrap_or(&state.config.username), "auth_method": if proxy_user.is_some() { "pocket-id" } else { "password" }, "secondary_required": state.config.secondary_password_hash.is_some(), "download_path": config.openlist.download_path, "download_tool": config.openlist.download_tool, "media_types": config.openlist.media_types.iter().map(|m| json!({"id":m.id,"label":m.label})).collect::<Vec<_>>(), "allowed_sources": config.search.allowed_sources, "pansou_enabled": config.pansou.is_some(), "smartstrm": config.smartstrm}),
     ))
 }
 
@@ -489,6 +513,10 @@ struct Action {
     action: String,
     #[serde(default)]
     path: String,
+    #[serde(default)]
+    destination: String,
+    #[serde(default)]
+    media_type_id: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -516,19 +544,15 @@ fn valid_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn valid_inbox_browse_path(path: &str) -> Result<()> {
+fn valid_inbox_browse_path(path: &str, media_types: &[crate::config::MediaType]) -> Result<()> {
     valid_path(path)?;
-    if path == "/Movies"
-        || path.starts_with("/Movies/")
-        || path == "/TV"
-        || path.starts_with("/TV/")
-    {
+    if media_types.iter().any(|media_type| {
+        path == media_type.inbox_path
+            || path.starts_with(&format!("{}/", media_type.inbox_path.trim_end_matches('/')))
+    }) {
         Ok(())
     } else {
-        Err(err(
-            StatusCode::FORBIDDEN,
-            "仅允许读取 /Movies 和 /TV 暂存目录。",
-        ))
+        Err(err(StatusCode::FORBIDDEN, "仅允许读取已配置的暂存目录。"))
     }
 }
 fn valid_name(name: &str) -> Result<()> {
@@ -572,7 +596,9 @@ async fn action(
             json!({"kind": "storages", "items": client.storage_list().await.map_err(upstream)?})
         }
         "browse" => {
-            valid_inbox_browse_path(&input.path)?;
+            let config = state.ctx.config.read().await;
+            valid_inbox_browse_path(&input.path, &config.openlist.media_types)?;
+            drop(config);
             json!({"kind": "files", "path": input.path, "items": client.fs_list(&input.path).await.map_err(upstream)?})
         }
         "file" => {
@@ -625,9 +651,18 @@ async fn action(
             let task_ids = state.task_ids.lock().await.clone();
             let mut undone = Vec::new();
             let mut done = Vec::new();
-            for task_id in task_ids {
-                let mut task = client
-                    .get_offline_download_task_info(&task_id)
+            for task_ref in task_ids {
+                let task_client = if task_ref.account == "videos" {
+                    state
+                        .ctx
+                        .library_openlist
+                        .as_ref()
+                        .ok_or_else(|| bad("视频库账号未配置"))?
+                } else {
+                    client
+                };
+                let mut task = task_client
+                    .get_offline_download_task_info(&task_ref.id)
                     .await
                     .map_err(|error| {
                         tracing::error!("web own-task detail lookup failed: {error}");
@@ -651,9 +686,31 @@ async fn action(
             json!({"kind": "tools", "items": ["115 Open"]})
         }
         "download" => {
-            if input.path != "/Movies" && input.path != "/TV" {
-                return Err(bad("仅允许提交到 /Movies 或 /TV 暂存目录"));
+            let config = state.ctx.config.read().await;
+            let media_type = config
+                .openlist
+                .media_types
+                .iter()
+                .find(|m| m.id == input.media_type_id)
+                .ok_or_else(|| bad("请选择有效的媒体类型"))?;
+            let (target_client, target_path, account) = match input.destination.as_str() {
+                "inbox" => (&state.ctx.openlist, &media_type.inbox_path, "inbox"),
+                "videos" => (
+                    state
+                        .ctx
+                        .library_openlist
+                        .as_ref()
+                        .ok_or_else(|| bad("视频库账号未配置"))?,
+                    &media_type.videos_path,
+                    "videos",
+                ),
+                _ => return Err(bad("请选择暂存或直接入库")),
+            };
+            if !valid_path(target_path).is_ok() {
+                return Err(bad("媒体类型映射路径无效"));
             }
+            let target_path = target_path.clone();
+            drop(config);
             if input.urls.len() != 1 || input.tool != "115 Open" {
                 return Err(bad("每次只允许选择一个链接，并使用 115 Open"));
             }
@@ -663,13 +720,13 @@ async fn action(
                     return Err(bad("只提交磁力链接；115 分享请使用 115 官方转存。"));
                 }
             }
-            let task_id = client
-                .add_offline_download(input.urls, &input.tool, &input.path)
+            let task_id = target_client
+                .add_offline_download(input.urls, &input.tool, &target_path)
                 .await
                 .map_err(upstream)?;
             if let Some(task_id) = task_id {
-                if state.remember_task_id(task_id).await {
-                    json!({"kind": "message", "state": "submitted", "text": "OpenList 已接收提交请求。该状态不代表文件已落盘；稍后在任务页核对。若状态异常，先核对暂存目录，不要重复提交。"})
+                if state.remember_task_id(account, task_id).await {
+                    json!({"kind": "message", "state": "submitted", "text": "OpenList 已接收提交请求。该状态不代表文件已落盘；稍后在任务页核对目标目录。若状态异常，先核对目标目录，不要重复提交。"})
                 } else {
                     tracing::error!(
                         "OpenList task history could not be persisted after submission"

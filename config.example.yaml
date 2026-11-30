@@ -31,13 +31,23 @@ user:
 # OpenList 配置
 openlist:
   openlist_host: "https://openlist.your-domain.com"
-  # Web 服务推荐使用只限 /storage/inbox 的普通账号；password 在 SOPS/受限配置中保存。
+  # inbox 专用普通账号；凭据保存在部署环境的 secret store。
   openlist_username: ""
   openlist_password: ""
   # 兼容 Telegram Bot 的旧 token 模式；服务账号模式会按需重新登录以刷新 JWT。
   openlist_token: ""
-  download_path: /storage/girl
-  download_tool: 115 Cloud
+  download_path: /
+  download_tool: 115 Open
+  # 网页下载使用独立的库账号；服务端配置媒体类型和路径映射。
+  # library_account:
+  #   username: ""
+  #   password: ""
+  # media_types:
+  #   - id: example
+  #     label: "示例媒体类型"
+  #     inbox_path: "/inbox/example"
+  #     videos_path: "/videos/example"
+  #     processor_profile: "openlist-strm"
 
 # 盘搜配置（可选）
 pansou:

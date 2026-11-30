@@ -304,8 +304,7 @@ async fn authentication_csrf_expiry_logout_and_rate_limit() {
 #[tokio::test]
 async fn trusted_oidc_identity_is_accepted_only_from_the_configured_proxy() {
     let (mut state, _) = fixture().await;
-    Arc::get_mut(&mut state).unwrap().config.trusted_proxy_ip =
-        Some("192.0.2.10".parse().unwrap());
+    Arc::get_mut(&mut state).unwrap().config.trusted_proxy_ip = Some("192.0.2.10".parse().unwrap());
     let app = routes(state);
 
     let trusted = app
@@ -342,7 +341,7 @@ async fn trusted_oidc_identity_is_accepted_only_from_the_configured_proxy() {
                 .extension(ConnectInfo(
                     "192.0.2.10:4180".parse::<SocketAddr>().unwrap(),
                 ))
-                .body(Body::from(r#"{"action":"browse","path":"/Movies"}"#))
+                .body(Body::from(r#"{"action":"browse","path":"/configured"}"#))
                 .unwrap(),
         )
         .await
@@ -472,7 +471,10 @@ async fn search_filters_sources_and_reads_return_structured_data() {
     .await;
     assert_eq!(response["items"].as_array().unwrap().len(), 2);
     assert!(!response.to_string().contains("应当被过滤"));
-    for (action, path, kind) in [("tasks", "/Movies", "tasks"), ("tools", "/Movies", "tools")] {
+    for (action, path, kind) in [
+        ("tasks", "/configured", "tasks"),
+        ("tools", "/configured", "tools"),
+    ] {
         let response = json_body(
             request(
                 &app,
